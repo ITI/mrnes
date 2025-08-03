@@ -15,8 +15,10 @@ import (
 	"golang.org/x/exp/slices"
 	"gopkg.in/yaml.v3"
 	"math"
+    _ "time"
 	_ "os"
 	"sort"
+	"net"
 	"strconv"
 	"strings"
 )
@@ -251,14 +253,23 @@ type NetworkPortal struct {
 	LossRtn       map[int]*rtnRecord // indexed by connectID
 	ReportRtnSrc  map[int]*rtnRecord // indexed by connectID
 	ReportRtnDst  map[int]*rtnRecord // indexed by connectID
+    IPHdr         map[int]IPHdr
 	RequestRate   map[int]float64    // indexed by flowID to get requested arrival rate
 	AcceptedRate  map[int]float64    // indexed by flowID to get accepted arrival rate
 	Mode          map[int]string     // indexed by flowID to record mode of flow
 	Elastic       map[int]bool       // indexed by flowID to record whether flow is elastic
 	Pckt          map[int]bool       // indexed by flowID to record whether flow is packet
-	Connections   map[int]int        // indexed by connectID to get flowID
 	InvConnection map[int]int        // indexed by flowID to get connectID
 	LatencyConsts map[int]float64    // indexex by flowID to get latency constants on flow's route
+	IPToName      *IPTables			 // description of assignment of IP addresses and CIDR blocks
+    ExternEntry   evtm.EventHandlerFunction  // function to call on receipt of a packet from the exterior
+    NumExecThreads int
+}
+
+func (np *NetworkPortal) NewExecID() int {
+    np.NumExecThreads += 1
+    execID := np.NumExecThreads
+    return execID
 }
 
 // ActivePortal remembers the most recent NetworkPortal created
@@ -285,15 +296,15 @@ func CreateNetworkPortal() *NetworkPortal {
 	np.LossRtn = make(map[int]*rtnRecord)
 	np.ReportRtnSrc = make(map[int]*rtnRecord)
 	np.ReportRtnDst = make(map[int]*rtnRecord)
+    np.IPHdr = make(map[int]IPHdr)
 	np.RequestRate = make(map[int]float64)
 	np.AcceptedRate = make(map[int]float64)
 	np.Elastic = make(map[int]bool)
 	np.Pckt = make(map[int]bool)
 	np.Mode = make(map[int]string)
-	np.Connections = make(map[int]int)
 	np.InvConnection = make(map[int]int)
 	np.LatencyConsts = make(map[int]float64)
-
+	
 	// save the mrnes memory space version
 	ActivePortal = np
 	connections = 0
@@ -315,7 +326,6 @@ func (np *NetworkPortal) ClearRmFlow(flowID int) {
 	delete(np.LossRtn, connectID)
 	delete(np.ReportRtnSrc, connectID)
 	delete(np.ReportRtnDst, connectID)
-	delete(np.Connections, connectID)
 
 	delete(np.RequestRate, flowID)
 	delete(np.AcceptedRate, flowID)
@@ -351,6 +361,26 @@ func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm Ne
 		return
 	}
 
+	endpt := EndptDevByName[devName]
+
+    // if this is from a feed we check whether the port is expected
+    ipHdr := np.IPHdr[connectID]
+    found := false 
+
+    if len(ipHdr.DstIP) > 0 {
+        dstIPStr := ipHdr.DstIP+":"+strconv.Itoa(ipHdr.DstPort)    
+        _, present := endpt.EndptState.Extern[dstIPStr]
+        if present {
+            found = true
+        } else {
+            _, present = endpt.EndptState.Extern[ipHdr.DstIP]
+            found = present 
+        } 
+        if !found {
+            panic(fmt.Errorf("feed packet to %s unexpected", dstIPStr))
+        }
+    }
+
 	rtnRec.prArrvl *= nm.PrArrvl
 	rtnRec.pckts -= 1
 
@@ -365,6 +395,7 @@ func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm Ne
 	// so we can return now
 	rtnMsg := new(RtnMsgStruct)
 	rtnMsg.Latency = evtMgr.CurrentSeconds() - nm.StartTime
+
 	if nm.carriesPckt() {
 		rtnMsg.Rate = nm.PcktRate
 		rtnMsg.PrLoss = (1.0 - prArrvl)
@@ -380,8 +411,6 @@ func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm Ne
 
 	rtnCxt := rtnRec.rtnCxt
 	rtnFunc := rtnRec.rtnFunc
-
-	endpt := EndptDevByName[devName]
 
 	// schedule the re-integration into the application simulator, delaying by
 	// the interrupt handler cost (if any)
@@ -507,6 +536,7 @@ const (
 	T3
 	T2
 	T1
+    External
 	GeneralNet
 )
 
@@ -523,6 +553,8 @@ func NetScaleFromStr(netScale string) NetworkScale {
 		return T2
 	case "T1":
 		return T1
+    case "External":
+        return External
 	default:
 		return GeneralNet
 	}
@@ -541,6 +573,8 @@ func NetScaleToStr(ntype NetworkScale) string {
 		return "T2"
 	case T1:
 		return "T1"
+    case External:
+        return "External"
 	case GeneralNet:
 		return "GeneralNet"
 	default:
@@ -608,6 +642,7 @@ type paramObj interface {
 // The intrfcStruct holds information about a network interface embedded in a device
 type intrfcStruct struct {
 	Name      string          // unique name, probably generated automatically
+	IP		  net.Addr		  // internal representation of IP address, if any
 	Groups    []string        // list of groups this interface may belong to
 	Number    int             // unique integer id, probably generated automatically
 	DevType   DevCode         // device code of the device holding the interface
@@ -991,6 +1026,7 @@ func (intrfc *intrfcStruct) RmFlow(flowID int, rate float64, ingress bool) {
 // A networkStruct holds the attributes of one of the model's communication subnetworks
 type networkStruct struct {
 	Name        string        // unique name
+	CIDR		net.IPNet	  // CIDR representation, if any
 	Groups      []string      // list of groups to which network belongs
 	Number      int           // unique integer id
 	NetScale    NetworkScale  // type, e.g., LAN, WAN, etc.
@@ -1018,6 +1054,7 @@ type networkState struct {
 
 	Load    float64 // real-time value of total load (in units of Mbytes/sec)
 	Packets int     // number of packets actively passing in network
+    IsExtern bool   // true when the network represents entities outside of the model
 }
 
 // AddFlow updates a networkStruct's data structures to add
@@ -1158,19 +1195,20 @@ func createNetworkStruct(nd *NetworkDesc) *networkStruct {
 	ns.NetEndpts = make([]*endptDev, 0)
 
 	// make the state structure, will flesh it out from run-time configuration parameters
-	ns.NetState = createNetworkState(ns.Name)
+	ns.NetState = createNetworkState(nd)
 	return ns
 }
 
 // createNetworkState constructs the data for a networkState struct
-func createNetworkState(name string) *networkState {
+func createNetworkState(nd *NetworkDesc) *networkState {
 	ns := new(networkState)
 	ns.Flows = make(map[int]ActiveRec)
 	ns.Forward = make(map[int]map[intrfcIDPair]float64)
 	ns.ClassBndwdth = make(map[int]float64)
 	ns.Packets = 0
 	ns.Drop = false
-	ns.Rngstrm = rngstream.New(name)
+	ns.Rngstrm = rngstream.New(nd.Name)
+    ns.IsExtern = (nd.NetScale == "External")
 	return ns
 }
 
@@ -1307,6 +1345,9 @@ type endptDev struct {
 
 // a endptState holds extra informat used by the endpt
 type endptState struct {
+    ExternArrival evtm.EventHandlerFunction    // what to schedule to deal with an extern arrival 
+    Extern  map[string]bool      // holds IP:port strings of inputs that should be pushed up to pces level
+                                 // "": not external, "bckgrnd", "foregrnd"
 	Rngstrm *rngstream.RngStream // pointer to a random number generator
 	Trace   bool                 // switch for calling add trace
 	Drop    bool                 // whether to support packet drops at interface
@@ -1372,7 +1413,7 @@ func createEndptDev(endptDesc *EndptDesc) *endptDev {
 	endpt.EndptModel = endptDesc.Model
 	endpt.EndptCores = endptDesc.Cores
 	endpt.EndptID = nxtID() // unique integer id, generated at model load-time
-	endpt.EndptState = createEndptState(endpt.EndptName)
+	endpt.EndptState = createEndptState(endptDesc)
 	endpt.EndptIntrfcs = make([]*intrfcStruct, 0) // initialization of list of interfaces, to be augmented later
 
 	endpt.EndptGroups = make([]string, len(endptDesc.Groups))
@@ -1400,18 +1441,20 @@ func createEndptDev(endptDesc *EndptDesc) *endptDev {
 }
 
 // createEndptState constructs the data for the endpoint state
-func createEndptState(name string) *endptState {
+func createEndptState(endptDesc *EndptDesc) *endptState {
 	eps := new(endptState)
 	eps.Active = make(map[int]float64)
+    eps.Extern = make(map[string]bool)
 	eps.Load = 0.0
 	eps.Packets = 0
 	eps.Trace = false
 	eps.Forward = make(DFS)
-	eps.Rngstrm = rngstream.New(name)
+	eps.Rngstrm = rngstream.New(endptDesc.Name)
 
 	// default, nothing happens in the background
 	eps.BckgrndRate = 0.0
 	eps.BckgrndSrv = 0.0
+    
 	return eps
 }
 
@@ -1947,9 +1990,14 @@ type NetworkMsg struct {
 	MsrID          int             // measure identity ID from message delivered to network
 	StepIdx        int             // position within the route from source to destination
 	Route          *[]intrfcsToDev // pointer to description of route
+    DstIP          string          
+    SrcIP          string          
+    DstPort        int  
+    SrcPort        int
 	Connection     ConnDesc        // {DiscreteConn, MajorFlowConn, MinorFlowConn}
 	ExecID         int
 	FlowID         int            // flow id given by app at entry
+	FeedID         int            // feed id given by app at entry
 	ConnectID      int            // connection identifier
 	NetMsgType     NetworkMsgType // enum type packet,
 	PcktRate       float64        // rate rom source
@@ -1964,8 +2012,8 @@ type NetworkMsg struct {
 	Msg            any            // message being carried.
 	intrfcArr      float64
 	StrmPckt       bool
-	prevIntrfcID   int     // ID of interface through which message last passed
-	prevIntrfcSend float64 // time at which message left previous interface
+	prevIntrfcID   int			// ID of interface through which message last passed
+	prevIntrfcSend float64		// time at which message left previous interface
 }
 
 // carriesPckt returns a boolean indicating whether the message is a packet (verses flow)
@@ -2138,7 +2186,8 @@ func exitEgressIntrfc(evtMgr *evtm.EventManager, egressIntrfc any, data any) any
 	// pass time of last message from this interface to the destination,
 	// as this will be used at next interface for constructing
 	// strm arrival times that are synchronized with the foreground packet sends
-	evtMgr.Schedule(nxtIntrfc, *nm, enterIngressIntrfc, vrtime.SecondsToTimePri(netDelay, priority))
+    vs := vrtime.SecondsToTimePri(netDelay, priority)
+	evtMgr.Schedule(nxtIntrfc, *nm, enterIngressIntrfc, vs)
 
 	schedNxtMsgToIntrfc(evtMgr, intrfcQ)
 
@@ -2235,7 +2284,8 @@ func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) 
 	// statement below is just for debugging
 	// alignment := alignServiceTime(nxtIntrfc, roundFloat(currentTime+delay, rdigits), nmbody.MsgLen)
 	priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
-	evtMgr.Schedule(nxtIntrfc, nmbody, enterEgressIntrfc, vrtime.SecondsToTimePri(delay, priority))
+    vs := vrtime.SecondsToTimePri(delay, priority)
+	evtMgr.Schedule(nxtIntrfc, nmbody, enterEgressIntrfc, vs)
 	return nil
 }
 
@@ -2281,10 +2331,12 @@ func enterIntrfcService(evtMgr *evtm.EventManager, context any, data any) any {
 	// The event handler to schedule depends on whether the passage is egress or ingress
 	if ingress {
 		priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
-		evtMgr.Schedule(intrfc, nm, arriveIngressIntrfc, vrtime.SecondsToTimePri(latency, priority))
+        vs := vrtime.SecondsToTimePri(latency, priority)
+		evtMgr.Schedule(intrfc, nm, arriveIngressIntrfc, vs)
 	} else {
 		priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
-		evtMgr.Schedule(intrfc, nm, exitEgressIntrfc, vrtime.SecondsToTimePri(latency, priority))
+        vs := vrtime.SecondsToTimePri(latency, priority)
+		evtMgr.Schedule(intrfc, nm, exitEgressIntrfc, vs)
 	}
 
 	return nil
@@ -2483,5 +2535,16 @@ func prevDeviceName(msg *NetworkMsg) string {
 	rtStep := (*route)[msg.StepIdx]
 	srcIntrfc := IntrfcByID[rtStep.srcIntrfcID]
 	return srcIntrfc.Device.DevName()
+}
+
+// SimPause scheduled to stall simulation event processing until released
+func SimPause(evtMgr *evtm.EventManager, context any, data any) any {
+    simRelease := context.(chan bool)
+
+    fmt.Printf("at %f simulation is blocking at SimPause\n", evtMgr.CurrentSeconds())
+    //<- ActivePortal.SimRelease
+    <- simRelease
+    fmt.Println("SimPause release")
+    return nil
 }
 

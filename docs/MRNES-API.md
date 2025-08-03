@@ -419,7 +419,58 @@ exectime: float
 
 The DevExecDesc identifier is the same as the opcode indexing this list,  the model of the device which the timing is taken, and the bandwidth of the interfaces through which the operation (typically 'switch' or 'route') when the measurement was made.
 
-#### 4. Identity Sets
+#### 4. Format of ipmap.yaml dictionaries
+
+A pces/mrnes model may accept inputs from external sources, e.g.,  pcap packets that were previously recorded or that are being captured on-line.   Those packets will contain IP source and destination addresses,  but we do not require that the simulation model explicitly use the IP address space from which the packets are derived.    ipmap.yaml contains three lists of dictionaries.  
+
+```
+devices: [deviceDict]
+networks: [networkDict]
+feeds: [feedDict]
+
+```
+
+Here
+
+```
+deviceDict:
+	device : ENDPTNAME
+	network: NETWORKNAME
+	intIP: string
+	extIP: string
+```
+
+IP addresses are bound to network interfaces, and so we identify an interface by specifying the name of the device it is bound to, and the name of the network it faces.  Here we declare that the interface is known within the simulation model by an IP address specified by `intIP`, and if an external packet with source or destination address `extIP` arrives, it is understood that the interface being referenced is the one specified by this dictionary.
+
+The network list maps CIDR blocks to a named network
+
+```
+networkDict:
+	network: NETWORKNAME
+	intCIDR: string
+	extCIDR: string
+```
+
+This dictionary just states the equivalence of the external network identified by `extCIDR` to be the named network, and gives it an internal CIDR block assignment of `intCIDR`.
+
+One can introduce a feed of packets to the simulator in a number of ways, and the `feedDict` dictionary defines these.
+
+```
+feedDict:
+	name: string
+	active: int
+	dilation: float
+	srctype: {"file", "unix-socket", "net-socket"}
+	srcspec: string
+	start: float
+	time: {"packet", "clock"}
+```
+
+Every feed has name, for reference.  We can leave the specifications for a feed in the ipmap.yaml file but declare it to be inactive.  `active` is an integer encoding of boolean values to specify whether the simulation ought to expect packets to arrive from this feed.   Packets can read into the simulator from a file.  This involves no inter-process communication, but does require one to specify the source is a file (through the "file" assignment to attribute `srctype`) and the path to the PCAP file to read, given in attribute `srcspec`. The requirement is that the path specified be relative to the directory where the model input files discussed here are declared to be.   Packets may be presented to the simulator through sockets also,  in which case attribute `srctype` is either "unix-socket" or "net-socket" depending on whether the socket is in the file system shared by both the packet source and the simulator, or through the network.   In the former case `srcspec` is the absolute path to the file used to implement the socket, and in the latter case `srcspec` is assigned the port number the simulator will bind to in order to receive packets.    The remainder of the feedDict dictionary attributes relate to the assignment of virtual time to the arrival of the feed's packets.   When the `time` attribute is set to "packet" the simulator will create a virtual time base on the time stamp reported as being derived from the packet, assumed to be the number of micro-seconds in the Unix epoch (expressed in a 64-bit integer).   `start` is set to the virtual time to be ascribed to the first packet to be observed in the feed.  By saving the 1st packet's native time, on arrival of a subsequent packet one can compute the number of microseconds that elapsed between the dispatch of the first packet and the subsequent one.   This difference is scaled by the floating point attribute assigned to `dilation`, which either increase that difference in virtual time coordinates or decrease it, depending on whether `dilation` is great than or less than 1.0.
+
+
+
+#### 5. Identity Sets
 
 The specifications above frequently used a word all in upper case (an "Identity Set") in positions where in conformant yaml one would find the type 'string'.    Each identity set represents a set of strings, and the application of the word representing the set is meant to convey the constraint that in actual expression of the dictionary, one of the strings in the identity set is chosen.   This does NOT necessarily mean that *any* string in that set might appear there, this technique for expression is not sophisticated enough to convey some dependencies and limitations that exist, but does help to express how declarations in one portion of the model are used in others.
 

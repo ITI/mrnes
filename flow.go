@@ -136,7 +136,7 @@ func bgfPushStrmServiceTimes(evtMgr *evtm.EventManager, context any, data any) a
 	}
 
 	// tag a base arrival time for each interface on the route
-	route := findRoute(bgf.SrcID, bgf.DstID)
+	route := findRoute(bgf.SrcID, bgf.DstID, false, false)
 
 	for step := 0; step < len((*route)); step += 1 {
 
@@ -178,7 +178,7 @@ func bgfPcktArrivals(evtMgr *evtm.EventManager, context any, data any) any {
 	}
 
 	if bgf.StrmPckts == 0 {
-		route := findRoute(bgf.SrcID, bgf.DstID)
+		route := findRoute(bgf.SrcID, bgf.DstID, false, false)
 		originName := IntrfcByID[(*route)[0].dstIntrfcID].Name
 		bgf.Origin = strings.Replace(originName, "intrfc@", "", 1)
 	}
@@ -235,7 +235,7 @@ func bgfPcktArrivals(evtMgr *evtm.EventManager, context any, data any) any {
 		rtns := RtnDescs{Rtn: rtnDesc, Src: nil, Dst: nil, Loss: lossDesc}
 
 		ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize,
-			&connDesc, IDs, rtns, arrivalRatePckts, 0, true, bgf.StrmPckts+100, nil)
+			&connDesc, IDs, rtns, nil, arrivalRatePckts, 0, true, bgf.StrmPckts+100, nil)
 
 		bgf.StrmPckts += 1
 	}
@@ -262,7 +262,7 @@ func (bgf *Flow) StartFlow(evtMgr *evtm.EventManager, rtns RtnDescs) bool {
 		IDs := NetMsgIDs{ExecID: bgf.ExecID, FlowID: bgf.FlowID}
 
 		bgf.ConnectID, _, OK = ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize,
-			&connDesc, IDs, rtns, bgf.RequestedRate, 0, true, 0, nil)
+			&connDesc, IDs, rtns, nil, bgf.RequestedRate, 0, true, 0, nil)
 	}
 	return OK
 }
@@ -280,11 +280,11 @@ func (bgf *Flow) RmFlow(evtMgr *evtm.EventManager, context any, hdlr evtm.EventH
 
 	rtns := RtnDescs{Rtn: rtnDesc, Src: nil, Dst: nil, Loss: nil}
 
-	ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize, &connDesc, IDs, rtns, 0.0, 0, false, 0, nil)
+	ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize, &connDesc, IDs, rtns, nil, 0.0, 0, false, 0, nil)
 }
 
 func (bgf *Flow) ChangeRate(evtMgr *evtm.EventManager, requestRate float64) bool {
-	route := findRoute(bgf.SrcID, bgf.DstID)
+	route := findRoute(bgf.SrcID, bgf.DstID, false, false)
 
 	msg := new(NetworkMsg)
 	msg.Connection = ConnDesc{Type: FlowConn, Latency: Zero, Action: Chg}
@@ -324,7 +324,9 @@ func AcceptedFlowRate(evtMgr *evtm.EventManager, context any, data any) any {
 }
 
 func StartFlows(evtMgr *evtm.EventManager) {
-	ActivePortal = CreateNetworkPortal()
+	if ActivePortal == nil {
+		ActivePortal = CreateNetworkPortal()
+	}
 
 	rtnDesc := new(RtnDesc)
 	rtnDesc.Cxt = nil
@@ -345,7 +347,7 @@ func StartFlows(evtMgr *evtm.EventManager) {
 			continue
 		}
 
-		route := findRoute(bgf.SrcID, bgf.DstID)
+		route := findRoute(bgf.SrcID, bgf.DstID, false, false)
 		rtStep := (*route)[0]
 		srcIntrfc := IntrfcByID[rtStep.srcIntrfcID]
 		serviceTime := 1.0 / (srcIntrfc.State.Bndwdth * 1e6 / float64(8*bgf.FrameSize))

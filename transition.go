@@ -120,18 +120,13 @@ type NetMsgIDs struct {
 // | Discrete Packet | DiscreteConn  | N/A           | Zero, Place, Simulate | >0 => embedded          |
 // | Flow            | FlowConn      | Srt, Chg, End | Zero, Place, Simulate | flowID>0                |
 func (np *NetworkPortal) EnterNetwork(evtMgr *evtm.EventManager, srcDev, dstDev string, msgLen int,
-	connDesc *ConnDesc, IDs NetMsgIDs, rtns RtnDescs, requestRate float64, msrID int, strmPckt bool, strmPcktID int, msg any) (int, float64, bool) {
+	connDesc *ConnDesc, IDs NetMsgIDs, rtns RtnDescs, ipHdr *IPHdr, 
+    requestRate float64, msrID int, strmPckt bool, strmPcktID int, msg any) (int, float64, bool) {
 
 	// pull out the IDs for clarity
 	flowID := IDs.FlowID
 	connectID := IDs.ConnectID
 	execID := IDs.ExecID
-
-	// if connectID>0 make sure that an entry in np.Connections exists
-	_, present := np.Connections[connectID]
-	if connectID > 0 && !present {
-		panic(fmt.Errorf("non-zero connectID offered to EnterNetwork w/o corresponding Connections entry"))
-	}
 
 	// is the message about a discrete packet, or a flow?
 	isPckt := (connDesc.Type == DiscreteConn)
@@ -148,7 +143,47 @@ func (np *NetworkPortal) EnterNetwork(evtMgr *evtm.EventManager, srcDev, dstDev 
 	// find the route, which needs the endpoint IDs
 	srcID := TopoDevByName[srcDev].DevID()
 	dstID := TopoDevByName[dstDev].DevID()
-	route := findRoute(srcID, dstID)
+
+    var route *[]intrfcsToDev
+    // no IP header means we aren't routing using interfaces
+    if ipHdr == nil {
+	    route = findRoute(srcID, dstID, false, false)
+    } else {
+        // save the IP header
+        np.IPHdr[connectID] = *ipHdr
+
+        // want to find a route from the source interface to the destination interface
+        // means we need to get the interface IDs
+        srcDev := TopoDevByName[srcDev]
+        foundSrc := false
+        var srcIntrfcID int
+        for _, intrfc := range srcDev.DevIntrfcs() {
+            if intrfc.IP.String() == ipHdr.SrcIP {
+                srcIntrfcID = intrfc.Number
+                foundSrc = true
+                break
+            }
+        }
+
+        dstDev := TopoDevByName[dstDev]
+        foundDst := false
+
+        var dstIntrfcID int
+        for _, intrfc := range dstDev.DevIntrfcs() {
+            if intrfc.IP.String() == ipHdr.DstIP {
+                dstIntrfcID = intrfc.Number
+                foundDst = true
+                break
+            }
+        }
+        
+        if !(foundSrc && foundDst) {
+            int2ext := ActivePortal.IPToName.ExtIPByIntIP
+            panic(fmt.Errorf("failure to find interfaces for feed pckt from %s:%d to %s:%d",
+                int2ext[ipHdr.SrcIP], ipHdr.SrcPort, int2ext[ipHdr.DstIP], ipHdr.DstPort))
+        }         
+	    route = findRoute(srcIntrfcID, dstIntrfcID, true, true)
+    }
 
 	// make sure we have a route to use
 	if route == nil || len(*route) == 0 {
@@ -185,7 +220,6 @@ func (np *NetworkPortal) EnterNetwork(evtMgr *evtm.EventManager, srcDev, dstDev 
 
 		// remember the flowIDs, given the connectionID
 		if !isPckt {
-			np.Connections[connectID] = flowID
 			np.InvConnection[flowID] = connectID
 		}
 	}

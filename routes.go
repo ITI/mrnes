@@ -67,16 +67,21 @@ func ShowPath(src int, dest int, idToName map[int]string, thru map[int]int,
 // gNodes[i] refers to the MrNesbits network device with id i
 var gNodes map[int]simple.Node
 
+type rtSrc struct {
+    srcID int
+    srcIntrfc bool
+}
+
 // cachedSP saves the resultof computing shortest-path trees.
 // The key is the device id of the path source, the value is the graph/path representation of the tree
-var cachedSP map[int]path.Shortest
+var cachedSP map[rtSrc]path.Shortest
 
 // buildconnGraph returns a graph.Graph data structure built from
 // a MrNesbits representation of a node id and a list of node ids of
 // network devices it connects to.
 func buildconnGraph(edges map[int][]int) graph.Graph {
 	gNodes   = make(map[int]simple.Node)
-	cachedSP = make(map[int]path.Shortest)
+	cachedSP = make(map[rtSrc]path.Shortest)
 	connGraphBuilt = false
 	// connGraph := simple.NewWeightedUndirectedGraph(0, math.Inf(1))
 	connGraph := simple.NewWeightedDirectedGraph(0, math.Inf(1))
@@ -95,7 +100,7 @@ func buildconnGraph(edges map[int][]int) graph.Graph {
 		// for every neighbor in that list
 		for _, nbrID := range edgeList {
 			// represent the edge (with weight 1) in the form that the graph module represents it
-            if directedIDToDev[nodeID] == directedIDToDev[nbrID] {  
+            if directedIDToDevID[nodeID] == directedIDToDevID[nbrID] {  
 			    weightedEdge := simple.WeightedEdge{F: gNodes[nodeID], T: gNodes[nbrID], W: 0.0}
 			    connGraph.SetWeightedEdge(weightedEdge)
             } else {
@@ -111,9 +116,10 @@ func buildconnGraph(edges map[int][]int) graph.Graph {
 
 // getSPTree returns the shortest path tree rooted in input argument 'from' from
 // tree 'connGraph'.  If the tree is found in the cache it is returned, if not it is computed, saved, and returned.
-func getSPTree(from int, connGraph graph.Graph) path.Shortest {
+func getSPTree(from int, intrfc bool, connGraph graph.Graph) path.Shortest {
 	// look for existence of tree already
-	spTree, present := cachedSP[from]
+    rtIdx := rtSrc{srcID:from, srcIntrfc:intrfc}
+	spTree, present := cachedSP[rtIdx]
 	if present {
 		// yes, we're done
 		return spTree
@@ -124,7 +130,7 @@ func getSPTree(from int, connGraph graph.Graph) path.Shortest {
 	spTree = path.DijkstraFrom(gNodes[from], connGraph)
 
 	// save (using the MrNesbits identity for the node) and return
-	cachedSP[from] = spTree
+	cachedSP[rtIdx] = spTree
 
 	return spTree
 }
@@ -138,11 +144,18 @@ func convertNodeSeq(nsQ []graph.Node) []int {
 		nodeID, _ := strconv.Atoi(fmt.Sprintf("%d", node))
 
         // skip when adjacent nodes are pointing to the same device
-        if prevNodeID > -1 && directedIDToDev[prevNodeID] == directedIDToDev[nodeID] {
+        if prevNodeID > -1 && directedIDToDevID[prevNodeID] == directedIDToDevID[nodeID] {
             prevNodeID = nodeID
             continue
         }
-		rtn = append(rtn, directedIDToDev[nodeID])
+
+        // if the node is an interface skip over it 
+        if directedNodes[nodeID].j == 2 || directedNodes[nodeID].j == 3 {
+            prevNodeID = nodeID
+            continue
+        }
+
+		rtn = append(rtn, directedIDToDevID[nodeID])
         prevNodeID = nodeID
 	}
 	return rtn
@@ -155,10 +168,22 @@ var connGraphBuilt bool
 // connGraph is the path/graph representation of the mrnes network graph
 var connGraph graph.Graph
 
+
+func swapOutIntrfcID(nodeSeq []graph.Node, dstID int, reverse bool) {
+    lastNodeIdx := len(nodeSeq)-1
+    if reverse {
+        lastNodeIdx = 0
+    }
+    // replace last entry
+    nodeSeq[lastNodeIdx] = simple.Node(dstID)
+}
+
 // routeFrom returns the shortest path (as a sequence of network device identifiers)
 // from the named source to the named destination, through the provided graph (in mrnes
-// format of device ids)
-func routeFrom(srcID int, edges map[int][]int, dstID int) []int {
+// format of device ids).  toIntrfc is true when we are routing to a specific interface
+// as we will when routing to an IP address, in which case dstID is an interface ID
+//
+func routeFrom(srcID int, edges map[int][]int, dstID int, srcIntrfc, dstIntrfc bool) []int {
 	// make sure we've built the path/graph respresentation
 	if !connGraphBuilt {
 		// buildconnGraph creates the graph, and sets the connGraphBuilt flag
@@ -173,47 +198,52 @@ func routeFrom(srcID int, edges map[int][]int, dstID int) []int {
 	var route []int
 
 	// if we have already an spTree rooted in srcID we can use it.
-	spTree, present := cachedSP[srcID]
+    rtIdx := rtSrc{srcID:srcID, srcIntrfc:srcIntrfc}
+
+	spTree, present := cachedSP[rtIdx]
 
 	if present {
 		// get the path through the tree to the node with label dstID
 		// (representing the MrNesbits device with that label)
 		nodeSeq, _ = spTree.To(int64(dstID))
+    } else {
+        // get spTree rooted in srcID
+        spTree = getSPTree(srcID, srcIntrfc, connGraph)
 
-		// convert the sequence of graph/path nodes to a sequence of MrNesbits device ids
-		route = convertNodeSeq(nodeSeq)
-	} else {
-		// it may be that we have already a shortest path tree that is routed in the destination.
-		// if so, by symmetry the path is the same, just reversed.
-		spTree, present = cachedSP[dstID]
-		if present {
-			// get the path from the graph node with label dstID to the graph node with label srcID
-			revNodeSeq, _ := spTree.To(int64(srcID))
+        // get the path as a sequence of graph nodes, convert to a sequence of MrNesbits device id values
+        nodeSeq, _ = spTree.To(int64(dstID))
+    }
 
-			// convert that sequence of graph nodes to a sequence of MrNesbits device ids
-			revRoute := convertNodeSeq(revNodeSeq)
 
-			// these are reverse order, so turn them back around
-			lenR := len(revRoute)
-			for idx := 0; idx < lenR; idx++ {
-				route = append(route, revRoute[lenR-idx-1])
-			}
-		} else {
-			// we don't have a tree routed in either srcID or dstID, so make a tree rooted in srcID
-			spTree = getSPTree(srcID, connGraph)
+    // if the source is a specified interface, then the first element in the nodeSeq
+    // sequence should be replaced by the directed source node that contains it 
+    if srcIntrfc {
+        directedIntrfcID, _ := strconv.Atoi(fmt.Sprintf("%d", nodeSeq[0]))
+        directedSrcID := directedNodes[directedIntrfcID].i
+        nodeSeq[0] = simple.Node(directedSrcID)
+    } 
 
-			// get the path as a sequence of graph nodes, convert to a sequence of MrNesbits device id values
-			nodeSeq, _ = spTree.To(int64(dstID))
-			route = convertNodeSeq(nodeSeq)
-		}
-	}
+    // if the destination is not a specified interface, then the
+    // next-to-last element in nodeSeq is reference to an interface node and should be removed
+    if dstIntrfc {
+        // the last node in the sequence is an interface node that should be replaced
+        // by a node representing the destination node the interface is attached to    
+        lastIdx := len(nodeSeq)-1  
+        directedIntrfcID, _ := strconv.Atoi(fmt.Sprintf("%d", nodeSeq[lastIdx]))
+        directedDstID := directedNodes[directedIntrfcID].i
+        nodeSeq[lastIdx] = simple.Node(directedDstID)
+        nodeSeq = nodeSeq[:lastIdx+1]
+    }
 
+	// convert the sequence of graph/path nodes to a sequence of MrNesbits device ids
+	route = convertNodeSeq(nodeSeq)
 	return route
 }
 
 // rtEndpts holds the IDs of the starting and ending points of a route
 type rtEndpts struct {
 	srcID, dstID int
+    srcIntrfc, dstIntrfc bool
 }
 
 // commonNetID checks that intrfcA and intrfcB point at the same network and returns its name
@@ -239,9 +269,11 @@ var pcktRtCache map[rtEndpts]*[]intrfcsToDev = make(map[rtEndpts]*[]intrfcsToDev
 
 // findRoute analyzes the topology to discover a least-cost sequence
 // of interfaces through which to pass in order to pass from the source device
-// whose ID is given to the destination device
-func findRoute(srcID, dstID int) *[]intrfcsToDev {
-	endpoints := rtEndpts{srcID: srcID, dstID: dstID}
+// whose ID is given to the destination device.  intrfc is true when
+// we are routing to a specific interface as we will when routing to an IP address, in which case
+// dstID is the identity of the interface
+func findRoute(srcID, dstID int, srcIntrfc, dstIntrfc bool) *[]intrfcsToDev {
+	endpoints := rtEndpts{srcID: srcID, dstID: dstID, srcIntrfc:srcIntrfc, dstIntrfc:dstIntrfc}
 
 	// if we found and cached it already, return the cached route
 	rt, found := pcktRtCache[endpoints]
@@ -253,7 +285,28 @@ func findRoute(srcID, dstID int) *[]intrfcsToDev {
 	// need to expanded to carry all of the information about a routing
 	// step that is expected when traversing a route.  Use the directed graph
     // representation to avoid having endpts be transit devices in routes
-	route := routeFrom(devIDToDirected[srcID].i, directedTopoGraph, devIDToDirected[dstID].j)
+    var directedDstID int
+    var directedSrcID int
+
+    if dstIntrfc {
+        directedDstID, found = ingressIntrfcIDToDirectedID[dstID]
+        if !found {
+            panic(fmt.Errorf("interface ID %d not found to have a directed node representation", dstID))
+        }
+    } else {
+        directedDstID = devIDToDirectedID[dstID][1]
+    }
+
+    if srcIntrfc {
+        directedSrcID, found = egressIntrfcIDToDirectedID[srcID]
+        if !found {
+            panic(fmt.Errorf("interface ID %d not found to have a directed node representation", srcID))
+        }
+    } else {
+        directedSrcID = devIDToDirectedID[srcID][0]
+    }
+
+	route := routeFrom(directedSrcID, directedTopoGraph, directedDstID, srcIntrfc, dstIntrfc)
 
 	// struct intrfcsToDev describes a step in the route
 	routePlan := make([]intrfcsToDev, 0)

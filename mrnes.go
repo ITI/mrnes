@@ -1,40 +1,87 @@
 package mrnes
 
-// sys.go has code that builds the system data structures
-
 import (
 	"fmt"
 	"github.com/iti/evt/evtm"
 	"github.com/iti/evt/vrtime"
 	"github.com/iti/rngstream"
 	"golang.org/x/exp/slices"
+    "path/filepath"
 	"math"
 	"path"
 	"sort"
 	"strconv"
 )
 
-// declare global variables that are loaded from
-// analysis of input files
+// opTimeDesc holds data describing the time required to perform a device operation,
+// depending on the device's interface bandwidths and the length of the packet used
+// in the measurement
 type opTimeDesc struct {
 	execTime, bndwdth float64
 	pcktLen           int
 }
 
+// FeedDesc holds attributes that describe a PCAP packet feed
+type FeedDesc struct {
+    Active   bool           // whether the declared feed is actively being used 
+    Dilation float64        // a factor that increases ( > 1.0) or decreases ( < 1.0 )time epoches
+    Name     string         // some identifier
+    SrcType  string         // in {file, unix-socket, net-socket}
+    SrcSpec  string         // depends on SrcType.  For file, is file path relative to inputDir.
+                            // For unix-socket, is absolute path of file used as socket.
+                            // net-socket, is port number (as string)
+    Start    float64        // The virtual time ascribed to the first packet in the feed to arrive.
+    Time     string         // Arrival time of the packet, in microseconds since Unix epoch
+    FirstPcktUnixTime int64   // time since Unix epoch in micro-seconds
+    SimRelease chan bool    // used when feed is socket to block simulation advance until 'next' pckt arrival time is known
+    FeedRelease chan bool   // used (in principle) to stop the feed
+    FileRdr  *filePCAPReader    // when the SrcType is file, a pointer to the corresponding filePCAPReader structure
+    SocketRdr *socketPCAPReader // when the SrcType is not file, a pointer to the corresponding socketPCAPReader structure
+}
+
+// CreateFeedDesc is a simple constructor making a FeedDesc based on an input FeedParams struct
+func CreateFeedDesc(fps *FeedParams) *FeedDesc {
+    fd := new(FeedDesc)
+    fd.Active   = (fps.Active==1)
+    fd.Dilation = fps.Dilation
+    fd.Name     = fps.Name
+    fd.SrcSpec  = fps.SrcSpec
+    fd.SrcType  = fps.SrcType
+    fd.Start    = fps.Start
+    fd.Time     = fps.Time
+    fd.SimRelease   = make(chan bool)
+    fd.FeedRelease = make(chan bool)
+    return fd
+}
+
+// devExecTimeTbl holds the execution time descriptions.
+// Highest order index is the operation type (e.g., 'route', 'switch')
+// Next order index is the model of the device, which points to a list
+// of measurements that may vary in packet length and device interface bandwidth
 var devExecTimeTbl map[string]map[string][]opTimeDesc
+
 type OpMethod func(TopoDev, string, *NetworkMsg) float64
+var expEvtMgr *evtm.EventManager
+
+// FeedDescList holds a list of descriptors of all the feeds
+var FeedDescList []*FeedDesc
+var FeedActive bool
+var InputDir string
 
 // set up an empty method to test against when looking to follow the link to the OpMethod
 func emptyOpMethod(topo TopoDev, arg string, msg *NetworkMsg) float64 {
 	return 0.0
 }
 
-// first index is device name, second index is either SwitchOp or RouteOp from message
+// first index is device name, second index is either SwitchOp or RouteOp from message.
+// Unused at this point, is prep for user-custom processing of messages through switch and router
 var devExecOpTbl map[string]map[string]OpMethod
 
 // QkNetSim is set from the command line, when selected uses 'quick' form of network simulation
 var QkNetSim bool = false
 
+// DefaultInt DefaultFloat DefaultBool DefaultStr are dictionaries that hold
+// default values for various attributes, indexed by the attribute's name
 var DefaultInt = make(map[string]int)
 var DefaultFloat = make(map[string]float64)
 var DefaultBool = make(map[string]bool)
@@ -50,6 +97,9 @@ var u01List []float64
 var numU01 int = 10000
 
 var defaultIntrfcBndwdth float64 = 100.0
+
+// DefaultRouteOp and DefaultSwitchOp hold the names of the operations that are used to look up
+// route or switch operation costs if no operation is specified
 var DefaultRouteOp = "route"
 var DefaultSwitchOp = "switch"
 
@@ -136,8 +186,7 @@ func buildDevExecTimeTbl(detl *DevExecList) map[string]map[string][]opTimeDesc {
 
 var devTraceMgr *TraceManager
 
-// intfrastructure for inter-func addressing (including x-compPattern addressing)
-
+// MrnesApp is infrastructure for inter-func addressing (including x-compPattern addressing)
 type MrnesApp interface {
 
 	// a globally unique name for the application
@@ -211,13 +260,55 @@ func LoadStateParams(base string) error {
 	return nil
 }
 
+// LoadIPMap reads in the dictionary from the ipmap dictionary, creates
+// an IPTables dictionary to map external IP addresses to those expressed in the simulation model
+func LoadIPMap(base string) error {
+
+	// see whether IP map even exists.  No IP map implies no feed
+	if len(base) == 0 {
+		return nil
+	}
+
+	empty := make([]byte, 0)
+	ext := path.Ext(base)
+	useYAML := (ext == ".yaml") || (ext == ".yml")
+
+	ipm, err := ReadIPMap(base, useYAML, empty)
+	if err != nil {
+		return err
+	}
+
+    // transform the FeedParams dictionaries to FeedDesc dictionaries
+    FeedDescList = make([]*FeedDesc,0)
+    for _, feedparam := range ipm.Feeds {
+        FeedDescList = append(FeedDescList, CreateFeedDesc(&feedparam))
+    }
+
+    // for any feed that is reading from a file, pre-pend the input directory path to the file name
+    for _, feed := range FeedDescList {
+        if feed.SrcType == "file" {
+            feed.SrcSpec = filepath.Join(InputDir, feed.SrcSpec)
+        }
+    }    
+
+	// create the external to internal IP address maps
+	ipt := createIPTables(ipm)
+
+    // remember the address maps in the Network Portal
+	ActivePortal.IPToName = ipt	
+	return nil
+}
+
+
 // BuildExperimentNet bundles the functions of LoadTopo, LoadDevExec, and LoadStateParams
 func BuildExperimentNet(evtMgr *evtm.EventManager, dictFiles map[string]string,
 	useYAML bool, idCounter int, traceMgr *TraceManager) error {
 
+	expEvtMgr = evtMgr
 	topoFile := dictFiles["topo"]
 	devExecFile := dictFiles["devExec"]
 	baseFile := dictFiles["exp"]
+	ipFile   := dictFiles["ip"]
 
 	InitFlowList()
 
@@ -226,19 +317,44 @@ func BuildExperimentNet(evtMgr *evtm.EventManager, dictFiles map[string]string,
 	err1 := LoadDevExec(devExecFile)
 	err2 := LoadTopo(topoFile, idCounter, traceMgr)
 	err3 := LoadStateParams(baseFile)
-
+	
 	bckgrndRNG := rngstream.New("bckgrnd")
 	u01List = make([]float64, numU01)
 	for idx := 0; idx < numU01; idx++ {
 		u01List[idx] = bckgrndRNG.RandU01()
 	}
 
-	errs := []error{err1, err2, err3}
-
+	// StartFlows will create global network portal ActivePortal needed by LoadIPMap
 	StartFlows(evtMgr)
+
+	err4 := LoadIPMap(ipFile)
+	errs := []error{err1, err2, err3, err4}
+
+    // StartFeeds will schedule the feed routines
+    StartFeeds(evtMgr) 
 
 	// note that nil is returned if all errors are nil
 	return ReportErrs(errs)
+}
+
+// StartFeeds goes through the list of FeedDescs, and for each
+// creates eithe a filePCAPReader or socketPCAPReader, depending
+// on the source type.  The constructor calls schedule the events
+// involved in managing the input feeds
+func StartFeeds(evtMgr *evtm.EventManager) {
+    for _, feed := range FeedDescList {
+        if feed.SrcType == "file" {
+            feed.FileRdr = feed.CreateFilePCAPReader(evtMgr)
+        } 
+
+        if feed.SrcType == "unix-socket" {
+            feed.SocketRdr = feed.CreateSocketPCAPReader(evtMgr, true)
+        } 
+
+        if feed.SrcType == "net-socket" {
+            feed.SocketRdr = feed.CreateSocketPCAPReader(evtMgr, false)
+        }
+    }
 }
 
 // reorderExpParams is used to put the ExpParameter parameters in
@@ -604,11 +720,16 @@ var directedTopoGraph map[int][]int
 
 // index of the directed node is its identity.  The 'i' component of the intPair is its devID, j is 0 if the source, 1 if dest
 var directedNodes []intPair
+var directedNodeType map[int]string
 
 // index is devID, i compoment of intPair is directed id of source, j is directed id of destination
-var devIDToDirected map[int]intPair
+// var devIDToDirectedID map[int]intPair
+var devIDToDirectedID map[int][]int
 
-var directedIDToDev map[int]int
+var directedIDToDevID map[int]int
+var ingressIntrfcIDToDirectedID map[int]int
+var egressIntrfcIDToDirectedID map[int]int
+var directedNodeIntrfcs map[int][]int
 
 var NumIDs int = 0
 
@@ -660,21 +781,29 @@ func GetExperimentNetDicts(dictFiles map[string]string) (*TopoCfg, *DevExecList,
 	return tc, del, xd, xdx
 }
 
-func connectDirectedIds(dtg map[int][]int, id1, id2 int) {
-    // shouldn't happen
-    if id1==id2 {
-        return
-    }
-    
-    // create edge from source version of id1 to destination version of id2
-    srcDevID := devIDToDirected[id1].i
-    dstDevID := devIDToDirected[id2].j
-    dtg[srcDevID] = append(dtg[srcDevID], dstDevID)
-}
+func connectDirectedIDs(dtg map[int][]int, dev1IntrfcID, dev2IntrfcID int) {
 
-// connectIds remembers the asserted communication linkage between
+    // point the dev1IntrfcID interface node to the dev2IntrfcID node
+    directedDev1IntrfcID, present1 := egressIntrfcIDToDirectedID[dev1IntrfcID]
+    if !present1 {
+        panic(fmt.Errorf("failure to find directID for egress interface"))
+    }
+
+    directedDev2IntrfcID, present2 := ingressIntrfcIDToDirectedID[dev2IntrfcID]
+    if !present2 {
+        panic(fmt.Errorf("failure to find directID for ingress interface"))
+    }
+
+    _, present3 := dtg[directedDev1IntrfcID]
+    if !present3 {
+        dtg[directedDev1IntrfcID] = make([]int,0)
+    }
+    dtg[directedDev1IntrfcID] = append(dtg[directedDev1IntrfcID], directedDev2IntrfcID)
+} 
+
+// connectIDs remembers the asserted communication linkage between
 // devices with given id numbers through modification of the input map tg
-func connectIds(tg map[int][]int, id1, id2, intrfc1, intrfc2 int) {
+func connectIDs(tg map[int][]int, id1, id2, intrfc1, intrfc2 int) {
 	if routeStepIntrfcs == nil {
 		routeStepIntrfcs = make(map[intPair]intPair)
 	}
@@ -725,8 +854,13 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 	topoGraph = make(map[int][]int)
     directedTopoGraph = make(map[int][]int)
     directedNodes = make([]intPair,0)
-    devIDToDirected = make(map[int]intPair)
-    directedIDToDev = make(map[int]int)
+    directedNodeType = make(map[int]string)
+    devIDToDirectedID = make(map[int][]int)
+    directedIDToDevID = make(map[int]int)
+    ingressIntrfcIDToDirectedID = make(map[int]int)
+    egressIntrfcIDToDirectedID = make(map[int]int)
+
+    directedNodeIntrfcs = make(map[int][]int)
 
 	// fetch the router	descriptions
 	for _, rtr := range topoCfg.Routers {
@@ -956,48 +1090,95 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 		net.initNetworkStruct(&netd)
 	}
 
-	for _, dev := range TopoDevByID {
-		devID := dev.DevID()
+    sortedIDs := []int{}
+    for _, dev := range TopoDevByID {
+        sortedIDs = append(sortedIDs, dev.DevID())
+    }
+    sort.Ints(sortedIDs)
 
-        //      indices of directedTopoGraph are ids derived from position in directedNodes slide
-        // var directedTopoGraph map[int][]int
-        //      index of the directed node is its identity.  The 'i' component of the intPair is its devID, j is 0 if the source, 1 if dest
-        // var directedNodes []intPair
-        //      index is devID, i compoment of intPair is directed id of source, j is directed id of destination
-        // var devIDToDirected map[int]intPair
+	for didx := 0; didx < len(sortedIDs); didx += 1 {
+		devID := sortedIDs[didx]
+        dev := TopoDevByID[devID]
 
         // create directed nodes
         srcNode := intPair{i:devID, j:0}
-        dstNode := intPair{i:devID, j:1}
 
         // obtain ids and remember them as mapped to by devID
         srcNodeID := len(directedNodes)
+        directedNodeType[srcNodeID] = fmt.Sprintf("device %s source", dev.DevName())
+
         directedNodes = append(directedNodes, srcNode)
-        directedTopoGraph[srcNodeID] = make([]int,0)
+        directedTopoGraph[srcNodeID] = make([]int,0)    // list of directed edges from this source to other nodes
 
         dstNodeID := len(directedNodes)
+        dstNode   := intPair{i:devID, j:1}
+        directedNodeType[dstNodeID] = fmt.Sprintf("device %s destination", dev.DevName())
+
         directedNodes = append(directedNodes, dstNode)
         directedTopoGraph[dstNodeID] = make([]int,0)
-        devIDToDirected[devID] = intPair{i:srcNodeID, j:dstNodeID}
+        devIDToDirectedID[devID] = []int{srcNodeID, dstNodeID}
 
-        directedIDToDev[srcNodeID] = devID
-        directedIDToDev[dstNodeID] = devID
+        directedIDToDevID[srcNodeID] = devID
+        directedIDToDevID[dstNodeID] = devID
 
-        // if the device is not an endpoint create an edge from destination node to source node
+        // if the device is not an endpoint put an edge from the destination node to the source node
         if dev.DevType() != EndptCode {
-            directedTopoGraph[dstNodeID] = append(directedTopoGraph[dstNodeID], srcNodeID)
+            directedTopoGraph[dstNodeID] = []int{srcNodeID}
+        } 
+
+        // find the interfaces on devID, create a node for each 
+        for _,intrfc := range dev.DevIntrfcs() {
+
+            ingressIntrfcNodeID := len(directedNodes)
+            // have the interface node hold the directed ID of the destination.
+            // j coordinate is 2 to indicate an ingress interface node
+            ingressIntrfcNode := intPair{i:dstNodeID, j:2}
+            directedNodeType[ingressIntrfcNodeID] = fmt.Sprintf("device %s ingress intrfc", dev.DevName())
+
+            directedNodes = append(directedNodes, ingressIntrfcNode)
+            directedTopoGraph[ingressIntrfcNodeID] = []int{dstNodeID}  // intrfcNode points to destination endpoint node
+
+            _, present := directedNodeIntrfcs[dstNodeID]
+            if !present {
+                directedNodeIntrfcs[dstNodeID] = make([]int,0)
+            }
+            directedNodeIntrfcs[dstNodeID] = append(directedNodeIntrfcs[dstNodeID], ingressIntrfcNodeID) 
+    
+            egressIntrfcNodeID := len(directedNodes)
+            // have the interface node hold the directed ID of the destination.
+            // j coordinate is 3 to indicate an ingress interface node
+            egressIntrfcNode := intPair{i:srcNodeID, j:3}
+            directedNodeType[egressIntrfcNodeID] = fmt.Sprintf("device %s egress intrfc", dev.DevName())
+
+            directedNodes = append(directedNodes, egressIntrfcNode)
+
+            _, present = directedNodeIntrfcs[srcNodeID]
+            if !present {
+                directedNodeIntrfcs[srcNodeID] = make([]int,0)
+            }
+            directedNodeIntrfcs[srcNodeID] = append(directedNodeIntrfcs[srcNodeID], egressIntrfcNodeID) 
+    
+            directedTopoGraph[srcNodeID] = append(directedTopoGraph[srcNodeID], egressIntrfcNodeID)
+
+            directedIDToDevID[ingressIntrfcNodeID] = intrfc.Number
+            directedIDToDevID[egressIntrfcNodeID] = intrfc.Number
+
+            ingressIntrfcIDToDirectedID[intrfc.Number] = ingressIntrfcNodeID 
+            egressIntrfcIDToDirectedID[intrfc.Number]  = egressIntrfcNodeID 
         }
     }
 
 	// put all the connections recorded in the Cabled and Wireless fields into the topoGraph
-	for _, dev := range TopoDevByID {
-		devID := dev.DevID()
+    for didx := 0; didx < len(sortedIDs); didx += 1 {
+		devID := sortedIDs[didx]
+        dev := TopoDevByID[devID]
+
 		for _, intrfc := range dev.DevIntrfcs() {
 			connected := false
 			if intrfc.Cable != nil && compatibleIntrfcs(intrfc, intrfc.Cable) {
 				peerID := intrfc.Cable.Device.DevID()
-				connectIds(topoGraph, devID, peerID, intrfc.Number, intrfc.Cable.Number)
-                connectDirectedIds(directedTopoGraph, devID, peerID)
+				connectIDs(topoGraph, devID, peerID, intrfc.Number, intrfc.Cable.Number)
+                connectDirectedIDs(directedTopoGraph, intrfc.Number, intrfc.Cable.Number)
 				connected = true
 			}
 
@@ -1005,8 +1186,8 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 				for _, cintrfc := range intrfc.Carry {
 					if compatibleIntrfcs(intrfc, cintrfc) {
 						peerID := cintrfc.Device.DevID()
-						connectIds(topoGraph, devID, peerID, intrfc.Number, cintrfc.Number)
-                        connectDirectedIds(directedTopoGraph, devID, peerID)
+						connectIDs(topoGraph, devID, peerID, intrfc.Number, cintrfc.Number)
+                        connectDirectedIDs(directedTopoGraph, intrfc.Number, cintrfc.Number)
 						connected = true
 					}
 				}
@@ -1015,12 +1196,12 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 			if !connected && len(intrfc.Wireless) > 0 {
 				for _, conn := range intrfc.Wireless {
 					peerID := conn.Device.DevID()
-					connectIds(topoGraph, devID, peerID, intrfc.Number, conn.Number)
-                    connectDirectedIds(directedTopoGraph, devID, peerID)
+					connectIDs(topoGraph, devID, peerID, intrfc.Number, conn.Number)
+                    connectDirectedIDs(directedTopoGraph, intrfc.Number, conn.Number)
 				}
 			}
 		}
-	}
+	 }
 }
 
 func createBgfStruct(fd *FlowDesc) *Flow {
@@ -1055,6 +1236,8 @@ func addTopoDevLookup(tdID int, tdName string, td TopoDev) {
 	TopoDevByName[tdName] = td
 }
 
+// Initialize the data structures for the background computation component
+// of the given endpoint
 func InitializeBckgrndEndpt(evtMgr *evtm.EventManager, endptDev *endptDev) {
 	if !(endptDev.EndptState.BckgrndRate > 0.0) {
 		return
@@ -1090,6 +1273,8 @@ func InitializeBckgrndEndpt(evtMgr *evtm.EventManager, endptDev *endptDev) {
 	ts.bckgrndOn = true
 }
 
+// InitializeBckgrnd initializes the background computation component of
+// all the endpoints in the model
 func InitializeBckgrnd(evtMgr *evtm.EventManager) {
 	for _, endptDev := range EndptDevByName {
 		InitializeBckgrndEndpt(evtMgr, endptDev)

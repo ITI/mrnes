@@ -133,6 +133,7 @@ var numberOfRouters int
 var numberOfSwitches int
 var numberOfEndpts int
 var numberOfFlows int
+var numberOfFeeds int
 
 // maps that let you use a name to look up an object
 var objTypeByName map[string]string
@@ -682,7 +683,7 @@ type NetworkDesc struct {
 func CreateNetwork(name, NetScale string, MediaType string) *NetworkFrame {
 	nf := new(NetworkFrame)
 	nf.Name = name           // name that is unique across entire simulation model
-	nf.NetScale = NetScale   // type such as "LAN", "WAN", "T3", "T2", "T1"
+	nf.NetScale = NetScale   // type such as "LAN", "WAN", "T3", "T2", "T1", "External"
 	nf.MediaType = MediaType // currently "wired" or "wireless"
 
 	// initialize slices
@@ -1056,19 +1057,6 @@ func (ff *FlowFrame) AddGroup(groupName string) {
 	}
 }
 
-// Transform returns a serializable RouterDesc, transformed from a FlowFrame.
-func (ff *FlowFrame) Transform() FlowDesc {
-	fd := new(FlowDesc)
-	fd.Name = ff.Name
-	fd.SrcDev = ff.SrcDev
-	fd.DstDev = ff.DstDev
-	fd.Mode = ff.Mode
-	fd.ReqRate = ff.ReqRate
-	fd.FrameSize = ff.FrameSize
-	fd.Groups = ff.Groups
-	return *fd
-}
-
 // FlowDesc describes parameters of a Router in the topology.
 type FlowDesc struct {
 	// Name is unique string identifier used to reference the flow
@@ -1079,6 +1067,20 @@ type FlowDesc struct {
 	ReqRate   float64  `json:"reqrate" yaml:"reqrate"`
 	FrameSize int      `json:"framesize" yaml:"framesize"`
 	Groups    []string `json:"groups" yaml:"groups"`
+}
+
+
+// Transform returns a serializable Flow, transformed from a FlowFrame.
+func (ff *FlowFrame) Transform() FlowDesc {
+	fd := new(FlowDesc)
+	fd.Name = ff.Name
+	fd.SrcDev = ff.SrcDev
+	fd.DstDev = ff.DstDev
+	fd.Mode = ff.Mode
+	fd.ReqRate = ff.ReqRate
+	fd.FrameSize = ff.FrameSize
+	fd.Groups = ff.Groups
+	return *fd
 }
 
 // SwitchDesc holds a serializable representation of a switch.
@@ -1231,6 +1233,7 @@ type EndptDesc struct {
 	Cores      int               `json:"cores" yaml:"cores"`
 	Accel      map[string]string `json:"accel" yaml:"accel"`
 	Interfaces []IntrfcDesc      `json:"interfaces" yaml:"interfaces"`
+    Extern     string            `json:"extern" yaml:"extern"`
 }
 
 // EndptFrame defines pre-serialization representation of a Endpt
