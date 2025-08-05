@@ -308,7 +308,7 @@ func BuildExperimentNet(evtMgr *evtm.EventManager, dictFiles map[string]string,
 	topoFile := dictFiles["topo"]
 	devExecFile := dictFiles["devExec"]
 	baseFile := dictFiles["exp"]
-	ipFile   := dictFiles["ip"]
+	ipFile   := dictFiles["ipmap"]
 
 	InitFlowList()
 
