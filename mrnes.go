@@ -60,7 +60,7 @@ func CreateFeedDesc(fps *FeedParams) *FeedDesc {
 // of measurements that may vary in packet length and device interface bandwidth
 var devExecTimeTbl map[string]map[string][]opTimeDesc
 
-type OpMethod func(TopoDev, string, *NetworkMsg) float64
+type FuncMethod func(TopoDev, string, *NetworkMsg, float64) float64
 var expEvtMgr *evtm.EventManager
 
 // FeedDescList holds a list of descriptors of all the feeds
@@ -68,14 +68,38 @@ var FeedDescList []*FeedDesc
 var FeedActive bool
 var InputDir string
 
-// set up an empty method to test against when looking to follow the link to the OpMethod
-func emptyOpMethod(topo TopoDev, arg string, msg *NetworkMsg) float64 {
+// set up an empty method to test against when looking to follow the link to the FuncMethod
+func emptyFuncMethod(topo TopoDev, arg string, msg *NetworkMsg, now float64) float64 {
 	return 0.0
 }
 
-// first index is device name, second index is either SwitchOp or RouteOp from message.
-// Unused at this point, is prep for user-custom processing of messages through switch and router
-var devExecOpTbl map[string]map[string]OpMethod
+func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) float64 {
+    serviceTime :=  DelayThruDevice(topo.DevModel(), funcName, msg.MsgLen, false)
+    startService := now
+    var newEndService float64
+    if topo.DevType() == SwitchCode {
+        switchDev := topo.(*switchDev)
+        if now < switchDev.SwitchState.FuncEndService {
+            startService = switchDev.SwitchState.FuncEndService
+        }
+        newEndService = startService+serviceTime
+        switchDev.SwitchState.FuncEndService = newEndService
+    } else {
+        routerDev := topo.(*routerDev)
+        if now < routerDev.RouterState.FuncEndService {
+            startService = routerDev.RouterState.FuncEndService
+        }
+        newEndService = startService+serviceTime
+        routerDev.RouterState.FuncEndService = newEndService
+    }
+    return newEndService-now 
+}
+
+// first index is type of device model.  Second index is function
+// code for which there is a function
+var devExecFuncList map[string][]string
+var devExecOpList map[string][]string
+var devExecFuncTbl map[string]FuncMethod = map[string]FuncMethod{"compute": computeMethod}
 
 // QkNetSim is set from the command line, when selected uses 'quick' form of network simulation
 var QkNetSim bool = false
@@ -100,7 +124,7 @@ var defaultIntrfcBndwdth float64 = 100.0
 
 // DefaultRouteOp and DefaultSwitchOp hold the names of the operations that are used to look up
 // route or switch operation costs if no operation is specified
-var DefaultRouteOp = "route"
+var DefaultRouterOp = "route"
 var DefaultSwitchOp = "switch"
 
 // buildDevExecTimeTbl creates a map structure that stores information about
@@ -237,7 +261,32 @@ func LoadDevExec(devExecFile string) error {
 		return err
 	}
 	devExecTimeTbl = buildDevExecTimeTbl(del)
-	devExecOpTbl = make(map[string]map[string]OpMethod)
+
+    // gather references to device functions
+    devExecFuncList = make(map[string][]string)
+    devExecOpList = make(map[string][]string)
+
+	for _, mapList := range del.Times {
+        for _, entry := range mapList {
+            // skip the operation descriptions, leaving the devfunc
+            devmodel := entry.Model
+            if len(entry.DevFunc) > 0 {
+                devfunc := entry.DevFunc
+                _, present := devExecFuncList[devmodel]
+                if !present {
+                    devExecFuncList[devmodel] = []string{}
+                }
+                devExecFuncList[devmodel] = append(devExecFuncList[devmodel], devfunc)
+            } else { 
+                devop := entry.DevOp
+                _, present := devExecOpList[devmodel]
+                if !present {
+                    devExecOpList[devmodel] = []string{}
+                }
+                devExecOpList[devmodel] = append(devExecOpList[devmodel], devop)
+            }
+        }
+    }         
 	return nil
 }
 

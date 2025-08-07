@@ -234,8 +234,10 @@ func bgfPcktArrivals(evtMgr *evtm.EventManager, context any, data any) any {
 
 		rtns := RtnDescs{Rtn: rtnDesc, Src: nil, Dst: nil, Loss: lossDesc}
 
+        meta := make(map[string]string)
+ 
 		ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize,
-			&connDesc, IDs, rtns, nil, arrivalRatePckts, 0, true, bgf.StrmPckts+100, nil)
+			&connDesc, IDs, rtns, nil, arrivalRatePckts, 0, true, bgf.StrmPckts+100, nil, meta)
 
 		bgf.StrmPckts += 1
 	}
@@ -261,8 +263,9 @@ func (bgf *Flow) StartFlow(evtMgr *evtm.EventManager, rtns RtnDescs) bool {
 		connDesc := ConnDesc{Type: FlowConn, Latency: Zero, Action: Srt}
 		IDs := NetMsgIDs{ExecID: bgf.ExecID, FlowID: bgf.FlowID}
 
+        meta := make(map[string]string)
 		bgf.ConnectID, _, OK = ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize,
-			&connDesc, IDs, rtns, nil, bgf.RequestedRate, 0, true, 0, nil)
+			&connDesc, IDs, rtns, nil, bgf.RequestedRate, 0, true, 0, nil, meta)
 	}
 	return OK
 }
@@ -279,8 +282,9 @@ func (bgf *Flow) RmFlow(evtMgr *evtm.EventManager, context any, hdlr evtm.EventH
 	rtnDesc.EvtHdlr = hdlr
 
 	rtns := RtnDescs{Rtn: rtnDesc, Src: nil, Dst: nil, Loss: nil}
+    meta := make(map[string]string)
 
-	ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize, &connDesc, IDs, rtns, nil, 0.0, 0, false, 0, nil)
+	ActivePortal.EnterNetwork(evtMgr, bgf.Src, bgf.Dst, bgf.FrameSize, &connDesc, IDs, rtns, nil, 0.0, 0, false, 0, nil, meta)
 }
 
 func (bgf *Flow) ChangeRate(evtMgr *evtm.EventManager, requestRate float64) bool {

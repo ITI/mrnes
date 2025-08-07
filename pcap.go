@@ -416,9 +416,12 @@ func (fdp *FeedDesc) distPCAP(evtMgr *evtm.EventManager, bfr []byte, pcktSimTime
     IDs := NetMsgIDs{ExecID: ActivePortal.NewExecID() ,FlowID: 0 ,ConnectID: connectID }
    
     ipHdr := IPHdr{SrcIP: intSrcIP, SrcPort:srcPort, DstIP: intDstIP, DstPort: dstPort}
+
+    metaData := make(map[string]string)
+    metaData["pcap"] = "true"
  
     ActivePortal.EnterNetwork(expEvtMgr, srcDevName, dstDevName, int(msgLen),
-        connDesc, IDs, rtns, &ipHdr, 0.0, 0, false, 0, bfr)
+        connDesc, IDs, rtns, &ipHdr, 0.0, 0, false, 0, bfr, metaData)
 
 	return true
 }

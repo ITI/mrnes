@@ -620,7 +620,7 @@ type TopoDev interface {
 	DevType() DevCode             // every device is one of the devCode types
 	DevModel() string             // model (or CPU) of device
 	DevIntrfcs() []*intrfcStruct  // we can get from devices a list of the interfaces they endpt, if any
-	DevDelay(*NetworkMsg) float64 // every device can be be queried for the delay it introduces for an operation
+	DevDelay(*NetworkMsg, float64) float64 // every device can be be queried for the delay it introduces for an operation
 	DevState() any                // every device as a structure of state that can be accessed
 	DevRng() *rngstream.RngStream // every device has its own RNG stream
 	DevAddActive(*NetworkMsg)     // add the connectID argument to the device's list of active connections
@@ -1537,7 +1537,7 @@ func (endpt *endptDev) DevRmActive(connectID int) {
 
 // DevDelay returns the state-dependent delay for passage through the device, as part of the TopoDev interface.
 // Not really applicable to endpt, so zero is returned
-func (endpt *endptDev) DevDelay(msg *NetworkMsg) float64 {
+func (endpt *endptDev) DevDelay(msg *NetworkMsg, now float64) float64 {
 	return 0.0
 }
 
@@ -1562,8 +1562,9 @@ type switchState struct {
 	Capacity   float64
 	Forward    DFS
 	Packets    int
-	DefaultOp  map[string]string
-	DevExecOpTbl map[string]OpMethod
+	DevExecFuncTbl map[string]FuncMethod
+	DevExecOps map[string]bool
+    FuncEndService float64
 }
 
 // createSwitchDev is a constructor, initializing a run-time representation of a switch from its desc description
@@ -1588,15 +1589,27 @@ func createSwitchState(switchDesc *SwitchDesc) *switchState {
 	ss.Drop = false
 	ss.Rngstrm = rngstream.New(switchDesc.Name)
 	ss.Forward = make(map[int]intrfcIDPair)
-	ss.DevExecOpTbl = make(map[string]OpMethod)
-	ss.DefaultOp = make(map[string]string)
-	for src := range switchDesc.OpDict {
-		op := switchDesc.OpDict[src]
-		ss.DefaultOp[src] = op
+	ss.DevExecFuncTbl = make(map[string]FuncMethod)
+    ss.DevExecOps = make(map[string]bool)
 
-		// use this initialization to test against in DevDelay
-		ss.DevExecOpTbl[op] = nil
-	}
+    // copy the mappings of functions to FuncMethods associated with switches of this model
+    funcNameList, present := devExecFuncList[switchDesc.Model] 
+    if present {
+        for _, funcName := range funcNameList {
+            funcOp, present0 :=  devExecFuncTbl[funcName]
+            if !present0 {
+                panic(fmt.Errorf("expected FuncMethod %s in device execution op table", funcName))
+            }
+            ss.DevExecFuncTbl[funcName] = funcOp
+        }
+    }
+
+    opNameList, present := devExecOpList[switchDesc.Model] 
+    if present {
+        for _, opName := range opNameList {
+            ss.DevExecOps[opName] = true
+        }
+    }
 	return ss
 }
 
@@ -1615,14 +1628,9 @@ func (swtch *switchDev) rmForward(flowID int) {
 	delete(swtch.SwitchState.Forward, flowID)
 }
 
-func (swtch *switchDev) AddDevExecOp(op string, opFunc OpMethod) {
-	swtch.SwitchState.DevExecOpTbl[op] = opFunc
+func (swtch *switchDev) AddDevExecFunc(op string, opFunc FuncMethod) {
+	swtch.SwitchState.DevExecFuncTbl[op] = opFunc
 }
-
-func (swtch *switchDev) SetDefaultOp(src, op string) {
-	swtch.SwitchState.DefaultOp[src] = op
-}
-
 
 // matchParam is used to determine whether a run-time parameter description
 // should be applied to the switch. Its definition here helps switchDev satisfy
@@ -1714,42 +1722,38 @@ func (swtch *switchDev) DevRmActive(connectID int) {
 }
 
 // devDelay returns the state-dependent delay for passage through the switch, as part of the TopoDev interface.
-func (swtch *switchDev) DevDelay(msg *NetworkMsg) float64 {
-	// if the switch doesn't do anything non-default just do the default switch
-	if len(swtch.SwitchState.DevExecOpTbl) == 0 {
-		return DelayThruDevice(swtch.SwitchModel, DefaultSwitchOp, msg.MsgLen)
-	}
+func (swtch *switchDev) DevDelay(msg *NetworkMsg, now float64) float64 {
 
-	// look for a match in the keys of the message metadata dictionary and
-	// keys in the switch DevExecOpTbl.  On a match, call the function in the table
-	// and pass to it the meta data
-	for metaKey := range msg.MetaData {
-		opFunc, present := swtch.SwitchState.DevExecOpTbl[metaKey]
-		if present {
+    // get the switching delay, independent of any functions.
+    // Look for op code in message to over-ride default
+    switchOp := DefaultSwitchOp
+    if len(msg.MetaData) > 0 {
+        for metaKey := range msg.MetaData {
+            _, present := swtch.SwitchState.DevExecOps[metaKey]
+            if present {
+                switchOp = metaKey
+                break
+            }
+        }   
+    }
+    opDelay := DelayThruDevice(swtch.SwitchModel, switchOp, msg.MsgLen, true) 
 
-			// see if the function is actually the empty one, meaning its not there
-			if opFunc == nil {
-				panic(fmt.Errorf("in switch %s dev op %s lacking user-provided instantiation", 
-					swtch.SwitchName, metaKey))
-			}
-			return opFunc(swtch, metaKey, msg)
-		}
-	}
-
-	// didn't find a match, so see if there is a default operation listed for traffic
-	// from the previous device
-	msgSrcName := prevDeviceName(msg)
-	defaultOp, present := swtch.SwitchState.DefaultOp[msgSrcName]
-	if present {
-		opFunc := swtch.SwitchState.DevExecOpTbl[defaultOp]
-		if opFunc == nil {
-			panic(fmt.Errorf("in switch %s dev op %s lacking user-provided instantiation", 
-				swtch.SwitchName, defaultOp))
-		}
-		return opFunc(swtch, defaultOp, msg)
-	}
-	// no user-defined default listed, so use system default
-	return DelayThruDevice(swtch.SwitchModel, DefaultSwitchOp, msg.MsgLen)
+    // the overall delay may depend also on some function whose cost
+    // may depend on the message length, and which may use hardware
+    // that has to be queued.  See if this device model has such functions
+    // and if the message meta data is citing it
+    funcDelay := 0.0
+    if len(swtch.SwitchState.DevExecFuncTbl) > 0 && len(msg.MetaData) > 0 {
+        // yes, so look up the function to call
+        for metaKey := range msg.MetaData {
+            funcHndl, present := swtch.SwitchState.DevExecFuncTbl[metaKey]
+            if present {
+                funcDelay = funcHndl(swtch, metaKey, msg, now)
+                break
+            } 
+        }   
+    }
+    return opDelay + funcDelay
 }
 
 // LogNetEvent satisfies TopoDev interface
@@ -1780,8 +1784,9 @@ type routerState struct {
 	Buffer  float64
 	Forward map[int]intrfcIDPair
 	Packets int
-	DefaultOp    map[string]string
-	DevExecOpTbl map[string]OpMethod
+	DevExecFuncTbl map[string]FuncMethod
+	DevExecOps map[string]bool
+    FuncEndService float64
 }
 
 // createRouterDev is a constructor, initializing a run-time representation of a router from its desc representation
@@ -1807,13 +1812,27 @@ func createRouterState(routerDesc *RouterDesc) *routerState {
 	rs.Drop = false
 	rs.Rngstrm = rngstream.New(routerDesc.Name)
 	rs.Forward = make(map[int]intrfcIDPair)
-	rs.DevExecOpTbl = make(map[string]OpMethod)
-	rs.DefaultOp = make(map[string]string)
-	for src := range routerDesc.OpDict {
-		op := routerDesc.OpDict[src]
-		rs.DefaultOp[src] = op
-		rs.DevExecOpTbl[op] = nil
-	}
+	rs.DevExecFuncTbl = make(map[string]FuncMethod)
+    rs.DevExecOps = make(map[string]bool)
+
+    // copy the mappings of functions to FuncMethods associated with routers of this model
+    funcNameList, present := devExecFuncList[routerDesc.Model] 
+    if present {
+        for _, funcName := range funcNameList {
+            funcOp, present0 :=  devExecFuncTbl[funcName]
+            if !present0 {
+                panic(fmt.Errorf("expected FuncMethod %s in device execution op table", funcName))
+            }
+            rs.DevExecFuncTbl[funcName] = funcOp
+        }
+    }
+
+    opNameList, present := devExecOpList[routerDesc.Model] 
+    if present {
+        for _, opName := range opNameList {
+            rs.DevExecOps[opName] = true
+        }
+    }
 	return rs
 }
 
@@ -1832,12 +1851,8 @@ func (router *routerDev) rmForward(flowID int) {
 	delete(router.RouterState.Forward, flowID)
 }
 
-func (router *routerDev) AddDevExecOp(op string, opFunc OpMethod) {
-	router.RouterState.DevExecOpTbl[op] = opFunc
-}
-
-func (router *routerDev) SetDefaultOp(src, op string) {
-	router.RouterState.DefaultOp[src] = op
+func (router *routerDev) AddDevExecFunc(op string, opFunc FuncMethod) {
+	router.RouterState.DevExecFuncTbl[op] = opFunc
 }
 
 // matchParam is used to determine whether a run-time parameter description
@@ -1937,38 +1952,37 @@ func (router *routerDev) DevRmActive(connectID int) {
 	delete(router.RouterState.Active, connectID)
 }
 
-func (router *routerDev) DevDelay(msg *NetworkMsg) float64 {
-	// if the router doesn't do anything non-default just do the default router
-	if len(router.RouterState.DevExecOpTbl) == 0 {
-		return DelayThruDevice(router.RouterModel, DefaultRouteOp, msg.MsgLen)
-	}
+func (router *routerDev) DevDelay(msg *NetworkMsg, now float64) float64 {
+    // get the routing delay, independent of any functions.
+    // Look for op code in message to over-ride default
+    routeOp := DefaultRouterOp
+    if len(msg.MetaData) > 0 {
+        for metaKey := range msg.MetaData {
+            _, present := router.RouterState.DevExecOps[metaKey]
+            if present {
+                routeOp = metaKey
+                break
+            }
+        }   
+    }
+    opDelay := DelayThruDevice(router.RouterModel, routeOp, msg.MsgLen, true) 
 
-	// look for a match in the keys of the message metadata dictionary and
-	// keys in the router DevExecOpTbl.  On a match, call the function in the table
-	// and pass to it the meta data
-	for metaKey := range msg.MetaData {
-		opFunc, present := router.RouterState.DevExecOpTbl[metaKey]
-		if present {
-			if opFunc == nil {
-				panic(fmt.Errorf("in router %s dev op %s lacking user-provided instantiation", router.RouterName, metaKey))
-			}
-			return opFunc(router, metaKey, msg)
-		}
-	}
-
-	// didn't find a match, so see if there is a default operation listed for traffic
-	// from the previous device
-	msgSrcName := prevDeviceName(msg)
-	defaultOp, present := router.RouterState.DefaultOp[msgSrcName]
-	if present {
-		opFunc := router.RouterState.DevExecOpTbl[defaultOp]
-		if opFunc == nil {
-			panic(fmt.Errorf("in router %s dev op %s lacking user-provided instantiation", router.RouterName, defaultOp))
-		}
-		return opFunc(router, "", msg)
-	}
-	// no user-defined default listed, so use system default
-	return DelayThruDevice(router.RouterModel, DefaultRouteOp, msg.MsgLen)
+    // the overall delay may depend also on some function whose cost
+    // may depend on the message length, and which may use hardware
+    // that has to be queued.  See if this device model has such functions
+    // and if the message meta data is citing it
+    funcDelay := 0.0
+    if len(router.RouterState.DevExecFuncTbl) > 0 && len(msg.MetaData) > 0 {
+        // yes, so look up the function to call
+        for metaKey := range msg.MetaData {
+            funcHndl, present := router.RouterState.DevExecFuncTbl[metaKey]
+            if present {
+                funcDelay = funcHndl(router, metaKey, msg, now)
+                break
+            } 
+        }   
+    }
+    return opDelay + funcDelay
 }
 
 // The intrfcsToDev struct describes a connection to a device.  Used in route descriptions
@@ -2008,7 +2022,7 @@ type NetworkMsg struct {
 	MsgLen         int            // length of the entire message, in bytes
 	PcktIdx        int            // index of packet with msg
 	NumPckts       int            // number of packets in the message this is part of
-	MetaData	   map[string]any // carrier of extra stuff
+	MetaData	   map[string]string // carrier of extra stuff
 	Msg            any            // message being carried.
 	intrfcArr      float64
 	StrmPckt       bool
@@ -2175,9 +2189,6 @@ func exitEgressIntrfc(evtMgr *evtm.EventManager, egressIntrfc any, data any) any
 	// log the completed departure
 	net.LogNetEvent(vtDepartTime, nm, "enter")
 
-	// alignment is for debugging only
-	// alignment := alignServiceTime(nxtIntrfc, roundFloat(currentTime+netDelay, rdigits), nm.MsgLen)
-
 	priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
 
 	// remember that we passed through this interface
@@ -2274,15 +2285,13 @@ func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) 
 	}
 
 	// get the delay through the device
-	delay := device.DevDelay(&nmbody)
+	delay := device.DevDelay(&nmbody, currentTime)
 	delay = roundFloat(delay, rdigits)
 
 	// advance position along route
 	nmbody.StepIdx += 1
 	nxtIntrfc := IntrfcByID[(*nmbody.Route)[nmbody.StepIdx].srcIntrfcID]
 
-	// statement below is just for debugging
-	// alignment := alignServiceTime(nxtIntrfc, roundFloat(currentTime+delay, rdigits), nmbody.MsgLen)
 	priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
     vs := vrtime.SecondsToTimePri(delay, priority)
 	evtMgr.Schedule(nxtIntrfc, nmbody, enterEgressIntrfc, vs)
@@ -2414,7 +2423,7 @@ func FindFrameSize(frameID int, rt *[]intrfcsToDev) int {
 	return frameSize
 }
 
-func DelayThruDevice(model, op string, msgLen int) float64 {
+func DelayThruDevice(model, op string, msgLen int, includesBW bool) float64 {
 	_, present := devExecTimeTbl[op]
 	if !present {
 		panic(fmt.Errorf("dev op timing requested for unknown op %v on model %s", op, model))
@@ -2425,6 +2434,11 @@ func DelayThruDevice(model, op string, msgLen int) float64 {
 		panic(fmt.Errorf("dev op timing requested for unknown model %s executing op %s", model, op))
 	}
 	x := devOpTimeFromTbl(tbl, op, model, msgLen)
+
+    // if we aren't considering bandwidth just return the computed time 
+    if !includesBW {
+        return x
+    }
 
 	// b1, b2 = Bndwdth
 	// x = ExecTime

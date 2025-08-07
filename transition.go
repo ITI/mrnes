@@ -121,7 +121,7 @@ type NetMsgIDs struct {
 // | Flow            | FlowConn      | Srt, Chg, End | Zero, Place, Simulate | flowID>0                |
 func (np *NetworkPortal) EnterNetwork(evtMgr *evtm.EventManager, srcDev, dstDev string, msgLen int,
 	connDesc *ConnDesc, IDs NetMsgIDs, rtns RtnDescs, ipHdr *IPHdr, 
-    requestRate float64, msrID int, strmPckt bool, strmPcktID int, msg any) (int, float64, bool) {
+    requestRate float64, msrID int, strmPckt bool, strmPcktID int, msg any, meta map[string]string) (int, float64, bool) {
 
 	// pull out the IDs for clarity
 	flowID := IDs.FlowID
@@ -272,7 +272,10 @@ func (np *NetworkPortal) EnterNetwork(evtMgr *evtm.EventManager, srcDev, dstDev 
 		nm.StrmPckt = strmPckt
 		nm.Msg = msg
 
-		nm.MetaData = make(map[string]any)
+		nm.MetaData = make(map[string]string)
+        for metaKey := range meta {
+            nm.MetaData[metaKey] = meta[metaKey]
+        }
 
 		// schedule the message's next destination
 		np.SendNetMsg(evtMgr, nm, delay)
