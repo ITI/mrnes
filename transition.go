@@ -43,6 +43,7 @@ type rtnRecord struct {
 	prArrvl float64
 	rtnFunc evtm.EventHandlerFunction
 	rtnCxt  any
+    rtnMeta map[string]string
 }
 
 // RprtRate is the structure of a message that is scheduled for delivery
@@ -204,6 +205,7 @@ func (np *NetworkPortal) EnterNetwork(evtMgr *evtm.EventManager, srcDev, dstDev 
 		numFrames = msgLen / frameSize
 		if msgLen%frameSize > 0 {
 			numFrames += 1
+            panic("unexpected number of frames")
 		}
 	}
 
@@ -953,7 +955,8 @@ func (np *NetworkPortal) SendNetMsg(evtMgr *evtm.EventManager, nm *NetworkMsg, o
 		alignment := alignServiceTime(intrfc, roundFloat(evtMgr.CurrentSeconds()+offset, rdigits), nm.MsgLen)
 
 		// schedule exit from first interface after msg passes through
-		evtMgr.Schedule(intrfc, *nm, enterEgressIntrfc, vrtime.SecondsToTime(offset+alignment))
+		//evtMgr.Schedule(intrfc, *nm, enterEgressIntrfc, vrtime.SecondsToTime(offset+alignment))
+		evtMgr.Schedule(intrfc, nm, enterEgressIntrfc, vrtime.SecondsToTime(offset+alignment))
 	}
 }
 
@@ -963,8 +966,9 @@ func (np *NetworkPortal) SendImmediate(evtMgr *evtm.EventManager, nm *NetworkMsg
 	// schedule exit from final interface after msg passes through
 	intrfc := IntrfcByID[(*nm.Route)[len(*nm.Route)-1].dstIntrfcID]
 	device := intrfc.Device
-	nmbody := *nm
-	ActivePortal.Depart(evtMgr, device.DevName(), nmbody)
+	//nmbody := *nm
+	//ActivePortal.Depart(evtMgr, device.DevName(), nmbody)
+	ActivePortal.Depart(evtMgr, device.DevName(), nm)
 }
 
 // PlaceNetMsg schedules the receipt of the message some deterministic time in the future,

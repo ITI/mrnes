@@ -487,7 +487,7 @@ func GetExpParamDesc() ([]string, map[string][]string, map[string][]string) {
 		ExpParams["Endpoint"] = []string{"trace", "model", "interruptdelay", "bckgrndSrv"}
 		ExpParams["Network"] = []string{"latency", "bandwidth", "capacity", "drop", "trace"}
 		ExpParams["Interface"] = []string{"latency", "delay", "buffer", "bandwidth",
-			"MTU", "rsrvd", "drop", "trace"}
+			"MTU", "rsrvd", "drop", "trace","detailedflow"}
 	}
 
 	return ExpParamObjs, ExpAttributes, ExpParams

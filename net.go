@@ -61,6 +61,7 @@ type intrfcQStruct struct {
 	intrfc    *intrfcStruct // interface this is attached to
 	ingress   bool          // true if this queue is for the ingress side of the interface
 	streaming bool          // true if there are strm packets at this interface
+    detailedFlowSim   bool  // true if we're using detailed simulation of the queuing delay
 	lambda    float64       // sum of rates of flows approaching this side of the interface
 	msgQueue  []*iQWrapper  // messages enqueued for passage through the interface
 	strmQ     *strmSet      // represents the stream of background packets through this side of the interface
@@ -160,8 +161,7 @@ func (iqs *intrfcQStruct) addNetworkMsg(evtMgr *evtm.EventManager, nm *NetworkMs
 
 		nxtMsg := iqs.msgQueue[0].nm
 		serviceTime := computeServiceTime(nxtMsg.MsgLen, intrfc.State.Bndwdth)
-		advanced, qDelay := iqs.strmQ.queueingDelay(evtMgr.CurrentSeconds(), nxtMsg.intrfcArr, 
-			serviceTime, nxtMsg.prevIntrfcID)
+		advanced, qDelay := iqs.strmQ.queueingDelay(time, nxtMsg.intrfcArr, serviceTime, nxtMsg.prevIntrfcID)
 
 		msrArrivals = false
 
@@ -263,6 +263,7 @@ type NetworkPortal struct {
 	LatencyConsts map[int]float64    // indexex by flowID to get latency constants on flow's route
 	IPToName      *IPTables			 // description of assignment of IP addresses and CIDR blocks
     ExternEntry   evtm.EventHandlerFunction  // function to call on receipt of a packet from the exterior
+    CopyMetaData  func(*NetworkMsg) // function to call to copy meta on network traffic re-entering application layer 
     NumExecThreads int
 }
 
@@ -352,7 +353,7 @@ func (np *NetworkPortal) EndptDevModel(devName string, accelName string) string 
 
 // Depart is called to return an application message being carried through
 // the network back to the application layer
-func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm NetworkMsg) {
+func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm *NetworkMsg) {
 	connectID := nm.ConnectID
 
 	// may not require knowledge that delivery made it
@@ -395,6 +396,7 @@ func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm Ne
 	// so we can return now
 	rtnMsg := new(RtnMsgStruct)
 	rtnMsg.Latency = evtMgr.CurrentSeconds() - nm.StartTime
+    rtnMsg.NetMsg = nm
 
 	if nm.carriesPckt() {
 		rtnMsg.Rate = nm.PcktRate
@@ -402,7 +404,9 @@ func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm Ne
 	} else {
 		rtnMsg.Rate = np.AcceptedRate[nm.FlowID]
 	}
-	rtnMsg.Msg = nm.Msg
+
+    // copy the meta data from network message into the CmpPtnMsg it carries (if any)
+    np.CopyMetaData(nm)
 
 	rtnMsg.DevIDs = make([]int, len(*(nm.Route)))
 	for idx, rtStep := range *(nm.Route) {
@@ -445,12 +449,13 @@ func (np *NetworkPortal) requestedLoadFracVec(vec []int) []float64 {
 // RtnMsgStruct formats the report passed from the network to the
 // application calling it
 type RtnMsgStruct struct {
-	Latency float64 // span of time (secs) from srcDev to dstDev
-	Rate    float64 // for a flow, its accept rate.  For a packet, the minimum non-flow bandwidth at a
-	// network or interface it encountered
-	PrLoss float64 // estimated probability of having been dropped somewhere in transit
-	DevIDs []int   // list of ids of devices visited on transition of network
-	Msg    any     // msg introduced at EnterNetwork
+	Latency float64     // span of time (secs) from srcDev to dstDev
+	Rate    float64     // for a flow, its accept rate.  For a packet, the minimum non-flow bandwidth at a
+	                    // network or interface it encountered
+	PrLoss float64      // estimated probability of having been dropped somewhere in transit
+	DevIDs []int        // list of ids of devices visited on transition of network
+    NetMsg *NetworkMsg  // network message that trigger the return 
+	Msg    any          // msg introduced at EnterNetwork
 }
 
 // Arrive is called at the point an application message is received by the network
@@ -459,7 +464,8 @@ type RtnMsgStruct struct {
 func (np *NetworkPortal) Arrive(rtns RtnDescs, frames int) int {
 
 	// record how to transition from network to upper layer, through event handler at upper layer
-	rtnRec := &rtnRecord{rtnCxt: rtns.Rtn.Cxt, rtnFunc: rtns.Rtn.EvtHdlr, prArrvl: 1.0, pckts: frames}
+    emptyDict := make(map[string]string)
+	rtnRec := &rtnRecord{rtnCxt: rtns.Rtn.Cxt, rtnFunc: rtns.Rtn.EvtHdlr, prArrvl: 1.0, pckts: frames, rtnMeta: emptyDict }
 
 	connectID := nxtConnectID()
 	np.ReturnTo[connectID] = rtnRec
@@ -467,21 +473,21 @@ func (np *NetworkPortal) Arrive(rtns RtnDescs, frames int) int {
 	// if requested, record how to notify source end of connection at upper layer through connection
 	if rtns.Src != nil {
 		rtnRec = new(rtnRecord)
-		*rtnRec = rtnRecord{rtnCxt: rtns.Src.Cxt, rtnFunc: rtns.Src.EvtHdlr, prArrvl: 1.0, pckts: 1}
+		*rtnRec = rtnRecord{rtnCxt: rtns.Src.Cxt, rtnFunc: rtns.Src.EvtHdlr, prArrvl: 1.0, pckts: 1, rtnMeta: emptyDict}
 		np.ReportRtnSrc[connectID] = rtnRec
 	}
 
 	// if requested, record how to notify destination end of connection at upper layer through event handler
 	if rtns.Dst != nil {
 		rtnRec = new(rtnRecord)
-		*rtnRec = rtnRecord{rtnCxt: rtns.Dst.Cxt, rtnFunc: rtns.Dst.EvtHdlr, prArrvl: 1.0, pckts: 1}
+		*rtnRec = rtnRecord{rtnCxt: rtns.Dst.Cxt, rtnFunc: rtns.Dst.EvtHdlr, prArrvl: 1.0, pckts: 1, rtnMeta: emptyDict}
 		np.ReportRtnDst[connectID] = rtnRec
 	}
 
 	// if requested, record how to notify occurance of loss at upper layer, through event handler
 	if rtns.Loss != nil {
 		rtnRec = new(rtnRecord)
-		*rtnRec = rtnRecord{rtnCxt: rtns.Loss.Cxt, rtnFunc: rtns.Loss.EvtHdlr, prArrvl: 1.0, pckts: 1}
+		*rtnRec = rtnRecord{rtnCxt: rtns.Loss.Cxt, rtnFunc: rtns.Loss.EvtHdlr, prArrvl: 1.0, pckts: 1, rtnMeta: emptyDict}
 		np.LossRtn[connectID] = rtnRec
 	}
 	return connectID
@@ -669,9 +675,10 @@ type intrfcState struct {
 	EgressTransit       bool
 	EgressTransitMsgID  int
 
-	MTU   int  // maximum packet size (bytes)
-	Trace bool // switch for calling add trace
-	Drop  bool // whether to permit packet drops
+	MTU   int         // maximum packet size (bytes)
+	Trace bool        // switch for calling add trace
+	Drop  bool        // whether to permit packet drops
+    FastFlowSim bool // whether to use M/D/1 sampling for flow-induced queueing delay
 
 	ToIngress   map[int]float64 // sum of flow rates into ingress side of device
 	ThruIngress map[int]float64 // sum of flow rates out of ingress side of device
@@ -699,7 +706,8 @@ func createIntrfcState(intrfc *intrfcStruct) *intrfcState {
 	iss.ThruEgress = make(map[int]float64)
 	iss.EgressLambda = 0.0
 	iss.IngressLambda = 0.0
-	iss.FlowModel = "expon"
+
+    iss.FastFlowSim = true
 	iss.IngressIntrfcQ = createIntrfcQueue(intrfc, true)
 
 	rng := intrfc.Device.DevRng()
@@ -880,6 +888,10 @@ func (intrfc *intrfcStruct) setParam(paramType string, value valueStruct) {
 		intrfc.State.MTU = value.intValue
 	case "trace":
 		intrfc.State.Trace = (value.intValue == 1)
+    case "detailedflow":
+        detailedflow := (value.intValue == 1)
+        intrfc.State.IngressIntrfcQ.detailedFlowSim = detailedflow
+        intrfc.State.EgressIntrfcQ.detailedFlowSim = detailedflow
 	case "drop":
 		intrfc.State.Drop = value.boolValue
 	}
@@ -1562,6 +1574,7 @@ type switchState struct {
 	Capacity   float64
 	Forward    DFS
 	Packets    int
+	DevExecOpTbl map[string]OpMethod
 	DevExecFuncTbl map[string]FuncMethod
 	DevExecOps map[string]bool
     FuncEndService float64
@@ -1589,6 +1602,7 @@ func createSwitchState(switchDesc *SwitchDesc) *switchState {
 	ss.Drop = false
 	ss.Rngstrm = rngstream.New(switchDesc.Name)
 	ss.Forward = make(map[int]intrfcIDPair)
+	ss.DevExecOpTbl = make(map[string]OpMethod)
 	ss.DevExecFuncTbl = make(map[string]FuncMethod)
     ss.DevExecOps = make(map[string]bool)
 
@@ -1598,7 +1612,7 @@ func createSwitchState(switchDesc *SwitchDesc) *switchState {
         for _, funcName := range funcNameList {
             funcOp, present0 :=  devExecFuncTbl[funcName]
             if !present0 {
-                panic(fmt.Errorf("expected FuncMethod %s in device execution op table", funcName))
+                panic(fmt.Errorf("expected FuncMethod %s in device execution function table", funcName))
             }
             ss.DevExecFuncTbl[funcName] = funcOp
         }
@@ -1631,6 +1645,13 @@ func (swtch *switchDev) rmForward(flowID int) {
 func (swtch *switchDev) AddDevExecFunc(op string, opFunc FuncMethod) {
 	swtch.SwitchState.DevExecFuncTbl[op] = opFunc
 }
+
+func (swtch *switchDev) AddDevExecOp(op string, opFunc OpMethod) {
+	swtch.SwitchState.DevExecOps[op] = true
+	swtch.SwitchState.DevExecOpTbl[op] = opFunc
+}
+
+
 
 // matchParam is used to determine whether a run-time parameter description
 // should be applied to the switch. Its definition here helps switchDev satisfy
@@ -1784,6 +1805,7 @@ type routerState struct {
 	Buffer  float64
 	Forward map[int]intrfcIDPair
 	Packets int
+	DevExecOpTbl map[string]OpMethod
 	DevExecFuncTbl map[string]FuncMethod
 	DevExecOps map[string]bool
     FuncEndService float64
@@ -1812,6 +1834,7 @@ func createRouterState(routerDesc *RouterDesc) *routerState {
 	rs.Drop = false
 	rs.Rngstrm = rngstream.New(routerDesc.Name)
 	rs.Forward = make(map[int]intrfcIDPair)
+	rs.DevExecOpTbl = make(map[string]OpMethod)
 	rs.DevExecFuncTbl = make(map[string]FuncMethod)
     rs.DevExecOps = make(map[string]bool)
 
@@ -1853,6 +1876,11 @@ func (router *routerDev) rmForward(flowID int) {
 
 func (router *routerDev) AddDevExecFunc(op string, opFunc FuncMethod) {
 	router.RouterState.DevExecFuncTbl[op] = opFunc
+}
+
+func (router *routerDev) AddDevExecOp(op string, opFunc OpMethod) {
+    router.RouterState.DevExecOps[op] = true
+	router.RouterState.DevExecOpTbl[op] = opFunc
 }
 
 // matchParam is used to determine whether a run-time parameter description
@@ -2105,12 +2133,14 @@ func enterEgressIntrfc(evtMgr *evtm.EventManager, egressIntrfc any, msg any) any
 
 	// cast data argument to network message. Notice that
 	// the entire message is passed, not just a pointer to it.
-	nm := msg.(NetworkMsg)
+	//nm := msg.(NetworkMsg)
+	nm := msg.(*NetworkMsg)
 
 	nowInSecs := roundFloat(evtMgr.CurrentSeconds(), rdigits)
 
 	// record arrival
-	intrfc.addTrace("enterEgressIntrfc", &nm, nowInSecs)
+	//intrfc.addTrace("enterEgressIntrfc", &nm, nowInSecs)
+	intrfc.addTrace("enterEgressIntrfc", nm, nowInSecs)
 
 	AddIntrfcTrace(devTraceMgr, evtMgr.CurrentTime(), nm.ExecID, nm.MsgID,
 		intrfc.Number, "enterEgress", intrfc.State.EgressIntrfcQ.Str())
@@ -2118,9 +2148,10 @@ func enterEgressIntrfc(evtMgr *evtm.EventManager, egressIntrfc any, msg any) any
 	// note the addition of a network message to the egress queue.
 	// This will cause any scheduling that is needed for passing to
 	// the exit step of the egress interface
-	newMsg := new(NetworkMsg)
-	*(newMsg) = nm
-	intrfc.State.EgressIntrfcQ.addNetworkMsg(evtMgr, newMsg)
+	//newMsg := new(NetworkMsg)
+	//*(newMsg) = nm
+	//intrfc.State.EgressIntrfcQ.addNetworkMsg(evtMgr, newMsg)
+	intrfc.State.EgressIntrfcQ.addNetworkMsg(evtMgr, nm)
 	return nil
 }
 
@@ -2198,7 +2229,8 @@ func exitEgressIntrfc(evtMgr *evtm.EventManager, egressIntrfc any, data any) any
 	// as this will be used at next interface for constructing
 	// strm arrival times that are synchronized with the foreground packet sends
     vs := vrtime.SecondsToTimePri(netDelay, priority)
-	evtMgr.Schedule(nxtIntrfc, *nm, enterIngressIntrfc, vs)
+	//evtMgr.Schedule(nxtIntrfc, *nm, enterIngressIntrfc, vs)
+	evtMgr.Schedule(nxtIntrfc, nm, enterIngressIntrfc, vs)
 
 	schedNxtMsgToIntrfc(evtMgr, intrfcQ)
 
@@ -2213,12 +2245,14 @@ func enterIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) a
 	intrfc := ingressIntrfc.(*intrfcStruct)
 
 	// cast data argument to network message
-	nm := msg.(NetworkMsg)
+	//nm := msg.(NetworkMsg)
+	nm := msg.(*NetworkMsg)
 
 	nowInSecs := evtMgr.CurrentSeconds()
 
 	// record arrival
-	intrfc.addTrace("enterIngressIntrfc", &nm, nowInSecs)
+	//intrfc.addTrace("enterIngressIntrfc", &nm, nowInSecs)
+	intrfc.addTrace("enterIngressIntrfc", nm, nowInSecs)
 
 	AddIntrfcTrace(devTraceMgr, evtMgr.CurrentTime(), nm.ExecID, nm.MsgID,
 		intrfc.Number, "enterInress", intrfc.State.IngressIntrfcQ.Str())
@@ -2226,9 +2260,10 @@ func enterIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) a
 	// note the addition of a network message to the ingress queue.
 	// This will cause any scheduling that is needed for passing to
 	// the exit step of the ingress interface
-	newMsg := new(NetworkMsg)
-	*(newMsg) = nm
-	intrfc.State.IngressIntrfcQ.addNetworkMsg(evtMgr, newMsg)
+	//newMsg := new(NetworkMsg)
+	//*(newMsg) = nm
+	//intrfc.State.IngressIntrfcQ.addNetworkMsg(evtMgr, newMsg)
+	intrfc.State.IngressIntrfcQ.addNetworkMsg(evtMgr, nm)
 	return nil
 }
 
@@ -2267,34 +2302,43 @@ func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) 
 	device := intrfc.Device
 	devCode := device.DevType()
 
-	nmbody := *nm
+	//nmbody := *nm
+
 	if devCode == EndptCode {
 		// schedule return into comp pattern system, where requested
-		ActivePortal.Depart(evtMgr, device.DevName(), nmbody)
+		//ActivePortal.Depart(evtMgr, device.DevName(), nmbody)
+		ActivePortal.Depart(evtMgr, device.DevName(), nm)
 		return nil
 	}
 
 	// estimate the probability of dropping the packet on the way out
 	if netDevType == RouterCode || netDevType == SwitchCode {
-		nxtIntrfc := IntrfcByID[(*nmbody.Route)[nm.StepIdx+1].srcIntrfcID]
+		//nxtIntrfc := IntrfcByID[(*nmbody.Route)[nm.StepIdx+1].srcIntrfcID]
+		nxtIntrfc := IntrfcByID[(*nm.Route)[nm.StepIdx+1].srcIntrfcID]
 		buffer := nxtIntrfc.State.BufferSize                         // buffer size in Mbytes
-		N := int(math.Round(buffer * 1e+6 / float64(nmbody.MsgLen))) // buffer length in Mbytes
+		//N := int(math.Round(buffer * 1e+6 / float64(nmbody.MsgLen))) // buffer length in Mbytes
+		N := int(math.Round(buffer * 1e+6 / float64(nm.MsgLen))) // buffer length in Mbytes
 		lambda := intrfc.State.IngressLambda
 		prDrop := estPrDrop(lambda, intrfc.State.Bndwdth, N)
-		nmbody.PrArrvl *= (1.0 - prDrop)
+		//nmbody.PrArrvl *= (1.0 - prDrop)
+		nm.PrArrvl *= (1.0 - prDrop)
 	}
 
 	// get the delay through the device
-	delay := device.DevDelay(&nmbody, currentTime)
+	//delay := device.DevDelay(&nmbody, currentTime)
+	delay := device.DevDelay(nm, currentTime)
 	delay = roundFloat(delay, rdigits)
 
 	// advance position along route
-	nmbody.StepIdx += 1
-	nxtIntrfc := IntrfcByID[(*nmbody.Route)[nmbody.StepIdx].srcIntrfcID]
+	//nmbody.StepIdx += 1
+	nm.StepIdx += 1
+	//nxtIntrfc := IntrfcByID[(*nmbody.Route)[nmbody.StepIdx].srcIntrfcID]
+	nxtIntrfc := IntrfcByID[(*nm.Route)[nm.StepIdx].srcIntrfcID]
 
 	priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
     vs := vrtime.SecondsToTimePri(delay, priority)
-	evtMgr.Schedule(nxtIntrfc, nmbody, enterEgressIntrfc, vs)
+	//evtMgr.Schedule(nxtIntrfc, nmbody, enterEgressIntrfc, vs)
+	evtMgr.Schedule(nxtIntrfc, nm, enterEgressIntrfc, vs)
 	return nil
 }
 

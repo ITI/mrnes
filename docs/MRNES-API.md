@@ -373,6 +373,7 @@ type DevExecList struct {
 
 type DevExecDesc struct {
     DevOp    string  `json:"devop" yaml:"devop"`
+    DevFunc  string  `json:"devfunc" yaml:"devfunc"`
     Model    string  `json:"model" yaml:"model"`
     PcktLen  int     `json:"pcktlen" yaml:"pcktlen"`
     ExecTime float64 `json:"exectime" yaml:"exectime"`
@@ -380,7 +381,7 @@ type DevExecDesc struct {
 }
 ```
 
-Here we see that the 'DevExecDesc' structure has the information needed for a given operation on a given device model, as measured with the specified packet length, and bandwidth on the device interfaces.  All of these are organized in a 'DevExecList' structure, by operation type.
+Here we see that the 'DevExecDesc' structure has the information needed for a given operation on a given device model, as measured with the specified packet length, and bandwidth on the device interfaces.  There is a distinction between device "operations" and device "functions", motivated by a use case where some routers could apply extra processing to packets they route.   Here then a device operation is to route, or switch, or some variation whose cost can be included, while a device function is a cost that is incurred in addition to whatever operation cost is involved.   A DevExecDesc record describes one of these two types, and requires that exactly one of the DevOp and DevFunc strings be non-empty, a distinction which **mrnes** uses to interpret how to use this information. All of DevExecDesc records are organized in a 'DevExecList' structure, by operation type.
 
 To create a 'DevExecList' structure with a given name (for organizational reference only, **mrnes** logic ignores this) one calls 
 
@@ -421,7 +422,7 @@ The DevExecDesc identifier is the same as the opcode indexing this list,  the mo
 
 #### 4. Format of ipmap.yaml dictionaries
 
-A pces/mrnes model may accept inputs from external sources, e.g.,  pcap packets that were previously recorded or that are being captured on-line.   Those packets will contain IP source and destination addresses,  but we do not require that the simulation model explicitly use the IP address space from which the packets are derived.    ipmap.yaml contains three lists of dictionaries.  
+A **pces/mrnes** model may accept inputs from external sources, e.g.,  pcap packets that were previously recorded or that are being captured on-line.   Those packets will contain IP source and destination addresses,  but we do not require that the simulation model explicitly use the IP address space from which the packets are derived.    ipmap.yaml contains three lists of dictionaries.  
 
 ```
 devices: [deviceDict]

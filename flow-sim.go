@@ -64,6 +64,9 @@ type strmSet struct {
 	// the rate (in frames/sec) that frames can be pushed through the interface
 	serviceRate float64
 
+    // sum of rates of streams in the stream set
+    aggStrmRate float64
+
 	// cummulative probability distribution of the number of stream packets that arrive in a service time
 	// slot, taken over all source interfaces
 	jntArrivalsCDF []float64
@@ -91,6 +94,7 @@ func createStrmSet(iqs *intrfcQStruct, strmRate, bndwdth float64, frameLen int,
 	ss.active = false
 	ss.iqs = iqs
 	ss.bndwdth = bndwdth
+    ss.aggStrmRate = -1.0  // flag that it is not yet computed
 	ss.frameLen = frameLen
 	frameLenMbits := float64(8*frameLen) / 1e6
 	ss.serviceRate = bndwdth / frameLenMbits
@@ -110,6 +114,48 @@ func (ss *strmSet) setBndwdth(bndwdth float64) {
 	frameLenMbits := float64(8*ss.frameLen) / 1e6
 	ss.serviceRate = bndwdth / frameLenMbits
 	ss.serviceTime = roundFloat(frameLenMbits/bndwdth, rdigits)
+}
+
+func (ss *strmSet) sampleStrmQueueingDelay(srcIntrfcID int) (bool, float64) {
+    // if the sum of the stream rates has not yet be computed, do so
+    if ss.aggStrmRate < 0.0 {
+        ss.aggStrmRate = 0.0
+        for sid := range ss.strmSrcIntrfc {
+            intrfc := ss.strmSrcIntrfc[sid]
+            ss.aggStrmRate += intrfc.strmFrameRate
+        }
+    }
+
+    arrivalRate := ss.aggStrmRate
+    _, present := ss.strmSrcIntrfc[srcIntrfcID]
+    if present {
+        arrivalRate  = roundFloat(arrivalRate-ss.strmSrcIntrfc[srcIntrfcID].strmFrameRate, rdigits)
+    } 
+ 
+    // compute the ratio of stream arrivals (excluding those from the source) to the service rate
+
+    var n int
+    var queueing float64
+    if arrivalRate > 0.0 {
+        rho := arrivalRate/ss.serviceRate
+
+        // fetch the station M/D/1 CDF associated with this rho
+        cdf := fetchMD1cdf(rho)
+
+        // sample U01
+        u01 := ss.rngstrm.RandU01()
+        for n=0; n<len(cdf); n+= 1 {
+            if u01 < cdf[n] {
+                break
+            }
+        }
+    }
+    // estimate time waiting for system to empty
+    if n > 0 {
+        u01 := ss.rngstrm.RandU01()
+        queueing = (float64(n-1)+u01)*ss.serviceTime 
+    }
+    return n>0, queueing
 }
 
 // createStrmArrivalsCDF is called after the stream reps for each of the
@@ -301,6 +347,10 @@ func (ss *strmSet) queueingDelay(currentTime, fgArrival, fgServiceTime float64, 
 		return false, 0.0
 	}
 
+    if !ss.iqs.detailedFlowSim {
+        return ss.sampleStrmQueueingDelay(srcIntrfcID)
+    }
+
 	// generate strm arrivals up to time fgArrival, with special attention to
 	// the srcIntrfcID stream to reflect synchronization.  These are written into
 	// ss.arrivals
@@ -409,3 +459,78 @@ func sampleGeoRV(u01 float64, params []float64) float64 {
 	trials := int(hitTime/params[1]) + 1
 	return float64(trials) * params[1]
 }
+
+var fctr []int64 = []int64{}
+func computeMD1Dist(rho float64) []float64 {
+    if len(fctr) == 0 {
+        fctr = make([]int64, 11)
+        fctr[0] = 1
+        fctr[1] = 1
+        fctr[2] = 2
+        for i:=3; i<11; i += 1 {
+            fctr[i] = fctr[i-1]*int64(i)
+        } 
+    }
+
+    d := make([]float64, 11)
+    ekrho := make([]float64, 11)
+
+    for k:=1; k<11; k += 1 {
+        ekrho[k] = math.Exp(float64(k)*rho)
+    }         
+
+    d[0] = 1.0-rho
+    d[1] = d[0]*(math.Exp(rho)-1.0) 
+
+    for n:= 2; n<11; n += 1 {
+        fn := float64(n)
+        sumn := math.Exp(fn*rho)
+        for k:=1; k<n; k += 1 {
+            fk := float64(k)
+            t1 := fk*rho + fn - fk
+            t2 := math.Pow(fk*rho, fn-fk-1.0)
+            t2 /= float64(fctr[n-k])
+            t2 *= t1
+            t2 *= ekrho[k]  
+            if (n-k)%2 == 0 {
+                // n-k is even
+                sumn += t2
+            } else {
+                sumn -= t2
+            }
+        }
+        if sumn < 0.0 {
+            break
+        } 
+        d[n] = (1.0-rho)*sumn
+    }
+    cdf := make([]float64, 11)
+    cdf[0] = d[0]
+    for idx:=1; idx<10; idx += 1 {
+        cdf[idx] = math.Min(1.0, cdf[idx-1]+d[idx])
+    }
+    cdf[10] = 1.0 
+    return cdf
+}
+
+type CDFDist struct {
+    rho float64
+    CDF []float64
+}
+
+var MD1DistCache []CDFDist = []CDFDist{}
+
+func fetchMD1cdf(rho float64) []float64 {
+    // look for an existing CDF whose rho is 'close enough'
+    for idx:=0; idx<len(MD1DistCache); idx += 1 {
+        if math.Abs(rho-MD1DistCache[idx].rho) < 1e-2 {
+            return MD1DistCache[idx].CDF
+        }
+    }
+    // need to make one
+    newCDF := CDFDist{rho: rho}
+    newCDF.CDF = computeMD1Dist(rho)
+    MD1DistCache = append(MD1DistCache, newCDF) 
+    return newCDF.CDF
+}
+

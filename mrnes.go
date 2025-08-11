@@ -61,6 +61,7 @@ func CreateFeedDesc(fps *FeedParams) *FeedDesc {
 var devExecTimeTbl map[string]map[string][]opTimeDesc
 
 type FuncMethod func(TopoDev, string, *NetworkMsg, float64) float64
+type OpMethod func(TopoDev, string, *NetworkMsg) float64
 var expEvtMgr *evtm.EventManager
 
 // FeedDescList holds a list of descriptors of all the feeds
@@ -100,6 +101,7 @@ func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) 
 var devExecFuncList map[string][]string
 var devExecOpList map[string][]string
 var devExecFuncTbl map[string]FuncMethod = map[string]FuncMethod{"compute": computeMethod}
+var devExecOpTbl map[string]OpMethod = make(map[string]OpMethod)
 
 // QkNetSim is set from the command line, when selected uses 'quick' form of network simulation
 var QkNetSim bool = false
@@ -539,6 +541,8 @@ func SetTopoParameters(expCfg *ExpCfg) {
 				vs = "1560"
 			case "trace":
 				vs = "false"
+            case "detailedflow":
+                vs = "false"
 			default:
 				vs = ""
 			}

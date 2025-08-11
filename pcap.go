@@ -399,11 +399,13 @@ func (fdp *FeedDesc) distPCAP(evtMgr *evtm.EventManager, bfr []byte, pcktSimTime
     // that will be the context for the event handler called to
     // inject
     dstIPStr := intDstIP+":"+strconv.Itoa(dstPort)
+    srcIPStr := intSrcIP+":"+strconv.Itoa(srcPort)
+    IPStr := srcIPStr+","+dstIPStr
 
     // create an return structure
     // making the fields of RtnDesc nil means the packet will not be pushed up to pces on arrival
     rdNull := RtnDesc{} 
-    rdRtn  := RtnDesc{Cxt: dstIPStr, EvtHdlr: dstEndpt.EndptState.ExternArrival}
+    rdRtn  := RtnDesc{Cxt: IPStr, EvtHdlr: dstEndpt.EndptState.ExternArrival}
     rtns   := RtnDescs{Rtn: &rdRtn, Src: &rdNull, Dst: &rdNull, Loss: &rdNull}
 
     connectID := ActivePortal.Arrive(rtns, 1)
@@ -419,7 +421,7 @@ func (fdp *FeedDesc) distPCAP(evtMgr *evtm.EventManager, bfr []byte, pcktSimTime
 
     metaData := make(map[string]string)
     metaData["pcap"] = "true"
- 
+
     ActivePortal.EnterNetwork(expEvtMgr, srcDevName, dstDevName, int(msgLen),
         connDesc, IDs, rtns, &ipHdr, 0.0, 0, false, 0, bfr, metaData)
 
