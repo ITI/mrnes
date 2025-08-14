@@ -482,8 +482,8 @@ func GetExpParamDesc() ([]string, map[string][]string, map[string][]string) {
 		ExpAttributes["Interface"] = []string{"name", "group", "devtype", "devname", "media", "network", "*"}
 		ExpAttributes["Network"] = []string{"name", "group", "media", "scale", "*"}
 		ExpParams = make(map[string][]string)
-		ExpParams["Switch"] = []string{"model", "buffer", "trace"}
-		ExpParams["Router"] = []string{"model", "buffer", "trace"}
+		ExpParams["Switch"] = []string{"model", "buffer", "trace", "func"}
+		ExpParams["Router"] = []string{"model", "buffer", "trace", "func"}
 		ExpParams["Endpoint"] = []string{"trace", "model", "interruptdelay", "bckgrndSrv"}
 		ExpParams["Network"] = []string{"latency", "bandwidth", "capacity", "drop", "trace"}
 		ExpParams["Interface"] = []string{"latency", "delay", "buffer", "bandwidth",

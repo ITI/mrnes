@@ -26,6 +26,7 @@ type DevExecDesc struct {
 	ExecTime float64 `json:"exectime" yaml:"exectime"`
 	Bndwdth  float64 `json:"bndwdth" yaml:"bndwdth"`
     DevFunc  string  `json:"devfunc" yaml:"devfunc"`
+    DevFuncApp  string `json:"devfuncapp" yaml:"devfuncapp"`
 }
 
 // A DevExecList holds a map (Times) whose key is the operation

@@ -348,17 +348,11 @@ func (fdp *FeedDesc) distPCAP(evtMgr *evtm.EventManager, bfr []byte, pcktSimTime
 	var dstIP string
     var srcPort int
     var dstPort int
-
+    
 	if ipLayer := pckt.Layer(layers.LayerTypeIPv4); ipLayer != nil {
 		ip, _ := ipLayer.(*layers.IPv4)
 		srcIP = ip.SrcIP.String()
 		dstIP = ip.DstIP.String()
-	}
-
-    // we need a source IP address to position the injection within the simulation model 
-	if len(srcIP) == 0 {
-		fmt.Print("No SrcIP observed in received PCAP packet, ignored\n")
-		return false
 	}
 
     // at this layer we don't care whether the protocol is TCP or UDP, but do want
@@ -376,55 +370,76 @@ func (fdp *FeedDesc) distPCAP(evtMgr *evtm.EventManager, bfr []byte, pcktSimTime
     }
 
 	// look up endpoint	that is home to the interface with the source IP address
-	srcDevName, present := ActivePortal.IPToName.NameByExtIP[srcIP]
-	if !present {
-		fmt.Printf("no mapping from SrcIP %s to device name, input packet ignored\n", srcIP)
-		return false
+	srcDevName, srcPresent := ActivePortal.IPToName.NameByExtIP[srcIP]
+    srcExpected := false
+    var intSrcIP string
+    var srcIPStr string
+    var srcEndpt *endptDev
+    if srcPresent {
+        intSrcIP = ActivePortal.IPToName.IntIPByExtIP[srcIP]
+        srcIPStr = intSrcIP+":"+strconv.Itoa(srcPort)
+	    srcEndpt = EndptDevByName[srcDevName]	
+    
+        // check whether the endpoint will accept external feeds as source
+        _, srcExpected = srcEndpt.EndptState.ExternSrc[srcIPStr]
+        if !srcExpected {
+            srcExpected = srcEndpt.EndptState.ExternSrc[srcIP]
+        } 
     }
 
 	// look up endpoint	that is home to the interface with the destination IP address
-	dstDevName, present := ActivePortal.IPToName.NameByExtIP[dstIP]
-	if !present {
-		fmt.Printf("no mapping from DstIP %s to device name, input packet ignored\n", dstIP)
-		return false
+	dstDevName, dstPresent := ActivePortal.IPToName.NameByExtIP[dstIP]
+    var intDstIP string
+    var dstIPStr string
+    var dstEndpt *endptDev
+    if dstPresent {
+        intDstIP = ActivePortal.IPToName.IntIPByExtIP[dstIP]
+        dstIPStr = intDstIP+":"+strconv.Itoa(dstPort)
+	    dstEndpt = EndptDevByName[dstDevName]	
     }
 
-	dstEndpt := EndptDevByName[dstDevName]	
-
-    // transform external IP address into internal IP address
-    intSrcIP := ActivePortal.IPToName.IntIPByExtIP[srcIP]
-    intDstIP := ActivePortal.IPToName.IntIPByExtIP[dstIP]
-
-    // use the combined destination IP and port address as a code
-    // that will be the context for the event handler called to
-    // inject
-    dstIPStr := intDstIP+":"+strconv.Itoa(dstPort)
-    srcIPStr := intSrcIP+":"+strconv.Itoa(srcPort)
     IPStr := srcIPStr+","+dstIPStr
 
-    // create an return structure
-    // making the fields of RtnDesc nil means the packet will not be pushed up to pces on arrival
-    rdNull := RtnDesc{} 
-    rdRtn  := RtnDesc{Cxt: IPStr, EvtHdlr: dstEndpt.EndptState.ExternArrival}
-    rtns   := RtnDescs{Rtn: &rdRtn, Src: &rdNull, Dst: &rdNull, Loss: &rdNull}
+    // if a source entry point is found schedule the source entry event handler
+    if srcPresent && srcExpected {
+        evtMgr.Schedule(IPStr, bfr, dstEndpt.EndptState.ExternSrcArrival, vrtime.SecondsToTime(0.0))
+        return true
+    }
 
-    connectID := ActivePortal.Arrive(rtns, 1)
+    // otherwise, if the source is not present and a destination entry point is found, schedule, 
+    // the destination entry event handler
+    if !srcPresent && dstPresent {
+        evtMgr.Schedule(IPStr, bfr, dstEndpt.EndptState.ExternDstArrival, vrtime.SecondsToTime(0.0))
+        return true
+    }
 
-    connDesc := new(ConnDesc)
-    connDesc.Type = DiscreteConn
-    connDesc.Latency = Simulate
-    connDesc.Action = None
+    // if the source is present and the destination is present, schedule a network injection 
+    if srcPresent && dstPresent {
+        // create an return structure
+        rdNull := RtnDesc{} 
+        rdRtn  := RtnDesc{Cxt: IPStr, EvtHdlr: dstEndpt.EndptState.ExternDstArrival}
+        rtns   := RtnDescs{Rtn: &rdRtn, Src: &rdNull, Dst: &rdNull, Loss: &rdNull}
 
-    IDs := NetMsgIDs{ExecID: ActivePortal.NewExecID() ,FlowID: 0 ,ConnectID: connectID }
-   
-    ipHdr := IPHdr{SrcIP: intSrcIP, SrcPort:srcPort, DstIP: intDstIP, DstPort: dstPort}
+        connectID := ActivePortal.Arrive(rtns, 1)
 
-    metaData := make(map[string]string)
-    metaData["pcap"] = "true"
+        connDesc := new(ConnDesc)
+        connDesc.Type = DiscreteConn
+        connDesc.Latency = Simulate
+        connDesc.Action = None
 
-    ActivePortal.EnterNetwork(expEvtMgr, srcDevName, dstDevName, int(msgLen),
-        connDesc, IDs, rtns, &ipHdr, 0.0, 0, false, 0, bfr, metaData)
+        IDs := NetMsgIDs{ExecID: ActivePortal.NewExecID() ,FlowID: 0 ,ConnectID: connectID }
+       
+        ipHdr := IPHdr{SrcIP: intSrcIP, SrcPort:srcPort, DstIP: intDstIP, DstPort: dstPort}
 
-	return true
+        metaData := make(map[string]string)
+        metaData["pcap"] = "true"
+
+        ActivePortal.EnterNetwork(expEvtMgr, srcDevName, dstDevName, int(msgLen),
+            connDesc, IDs, rtns, &ipHdr, float64(0.0), 0, false, 0, bfr, metaData)
+
+        return true
+    }
+    // don't know what to do with this packet so drop it
+    return false
 }
 

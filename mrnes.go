@@ -60,8 +60,9 @@ func CreateFeedDesc(fps *FeedParams) *FeedDesc {
 // of measurements that may vary in packet length and device interface bandwidth
 var devExecTimeTbl map[string]map[string][]opTimeDesc
 
-type FuncMethod func(TopoDev, string, *NetworkMsg, float64) float64
 type OpMethod func(TopoDev, string, *NetworkMsg) float64
+type FuncMethod func(TopoDev, string, *NetworkMsg, float64) float64
+
 var expEvtMgr *evtm.EventManager
 
 // FeedDescList holds a list of descriptors of all the feeds
@@ -83,14 +84,31 @@ func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) 
         if now < switchDev.SwitchState.FuncEndService {
             startService = switchDev.SwitchState.FuncEndService
         }
-        newEndService = startService+serviceTime
+        // figure delay due to waiting for background flows that arrive ahead of it
+        // mean number in system is rho + (0.5)*(rho^2/(1-rho)), which
+        // we multiply times the serviceTime
+        // look up the sum of flows into the device
+        var Lambda float64
+        for _, intrfc := range topo.DevIntrfcs() {
+            Lambda += intrfc.State.IngressLambda
+        }
+        rho := math.Min(Lambda*serviceTime,0.99)
+        meanInSys := rho + 0.5*(rho*rho/(1.0-rho))
+        newEndService = startService+serviceTime*(1.0 + meanInSys)
         switchDev.SwitchState.FuncEndService = newEndService
     } else {
         routerDev := topo.(*routerDev)
         if now < routerDev.RouterState.FuncEndService {
             startService = routerDev.RouterState.FuncEndService
         }
-        newEndService = startService+serviceTime
+        var Lambda float64
+        for _, intrfc := range topo.DevIntrfcs() {
+            Lambda += intrfc.State.IngressLambda
+        }
+        rho := math.Min(Lambda*serviceTime,0.99)
+        meanInSys := rho + 0.5*(rho*rho/(1.0-rho))
+        newEndService = startService+serviceTime*(1.0 + meanInSys)
+
         routerDev.RouterState.FuncEndService = newEndService
     }
     return newEndService-now 
@@ -100,6 +118,7 @@ func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) 
 // code for which there is a function
 var devExecFuncList map[string][]string
 var devExecOpList map[string][]string
+//var devExecFuncTbl map[string]FuncMethod = map[string]FuncMethod{"compute": computeMethod}
 var devExecFuncTbl map[string]FuncMethod = map[string]FuncMethod{"compute": computeMethod}
 var devExecOpTbl map[string]OpMethod = make(map[string]OpMethod)
 

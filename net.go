@@ -209,6 +209,13 @@ const (
 	FlowSrcRandom
 )
 
+type TransitType int
+const (
+    CrossTransit TransitType = iota
+    InteriorTransit
+    All
+)
+
 var msrArrivals bool = false
 
 // FlowAction describes the reason for the flow message, that it is starting, ending, or changing the request rate
@@ -370,11 +377,11 @@ func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm *N
 
     if len(ipHdr.DstIP) > 0 {
         dstIPStr := ipHdr.DstIP+":"+strconv.Itoa(ipHdr.DstPort)    
-        _, present := endpt.EndptState.Extern[dstIPStr]
+        _, present := endpt.EndptState.ExternDst[dstIPStr]
         if present {
             found = true
         } else {
-            _, present = endpt.EndptState.Extern[ipHdr.DstIP]
+            _, present = endpt.EndptState.ExternDst[ipHdr.DstIP]
             found = present 
         } 
         if !found {
@@ -626,7 +633,7 @@ type TopoDev interface {
 	DevType() DevCode             // every device is one of the devCode types
 	DevModel() string             // model (or CPU) of device
 	DevIntrfcs() []*intrfcStruct  // we can get from devices a list of the interfaces they endpt, if any
-	DevDelay(*NetworkMsg, float64) float64 // every device can be be queried for the delay it introduces for an operation
+	DevDelay(*NetworkMsg, float64, TransitType) float64 
 	DevState() any                // every device as a structure of state that can be accessed
 	DevRng() *rngstream.RngStream // every device has its own RNG stream
 	DevAddActive(*NetworkMsg)     // add the connectID argument to the device's list of active connections
@@ -1357,9 +1364,14 @@ type endptDev struct {
 
 // a endptState holds extra informat used by the endpt
 type endptState struct {
-    ExternArrival evtm.EventHandlerFunction    // what to schedule to deal with an extern arrival 
-    Extern  map[string]bool      // holds IP:port strings of inputs that should be pushed up to pces level
+    ExternSrcArrival evtm.EventHandlerFunction // what to schedule to deal with an extern arrival 
+    ExternDstArrival evtm.EventHandlerFunction // what to schedule to deal with an extern arrival 
+
+    ExternSrc  map[string]bool   // holds IP:port strings of inputs that should be pushed up to pces level
                                  // "": not external, "bckgrnd", "foregrnd"
+    ExternDst  map[string]bool   // holds IP:port strings of inputs that should be pushed up to pces level
+                                 // "": not external, "bckgrnd", "foregrnd"
+
 	Rngstrm *rngstream.RngStream // pointer to a random number generator
 	Trace   bool                 // switch for calling add trace
 	Drop    bool                 // whether to support packet drops at interface
@@ -1456,7 +1468,8 @@ func createEndptDev(endptDesc *EndptDesc) *endptDev {
 func createEndptState(endptDesc *EndptDesc) *endptState {
 	eps := new(endptState)
 	eps.Active = make(map[int]float64)
-    eps.Extern = make(map[string]bool)
+    eps.ExternSrc = make(map[string]bool)
+    eps.ExternDst = make(map[string]bool)
 	eps.Load = 0.0
 	eps.Packets = 0
 	eps.Trace = false
@@ -1549,7 +1562,7 @@ func (endpt *endptDev) DevRmActive(connectID int) {
 
 // DevDelay returns the state-dependent delay for passage through the device, as part of the TopoDev interface.
 // Not really applicable to endpt, so zero is returned
-func (endpt *endptDev) DevDelay(msg *NetworkMsg, now float64) float64 {
+func (endpt *endptDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
 	return 0.0
 }
 
@@ -1577,6 +1590,7 @@ type switchState struct {
 	DevExecOpTbl map[string]OpMethod
 	DevExecFuncTbl map[string]FuncMethod
 	DevExecOps map[string]bool
+    DevFuncEnabled map[string]TransitType
     FuncEndService float64
 }
 
@@ -1605,6 +1619,7 @@ func createSwitchState(switchDesc *SwitchDesc) *switchState {
 	ss.DevExecOpTbl = make(map[string]OpMethod)
 	ss.DevExecFuncTbl = make(map[string]FuncMethod)
     ss.DevExecOps = make(map[string]bool)
+    ss.DevFuncEnabled = make(map[string]TransitType)
 
     // copy the mappings of functions to FuncMethods associated with switches of this model
     funcNameList, present := devExecFuncList[switchDesc.Model] 
@@ -1682,6 +1697,18 @@ func (swtch *switchDev) setParam(param string, value valueStruct) {
 		swtch.SwitchState.BufferSize = value.floatValue
 	case "trace":
 		swtch.SwitchState.Trace = value.boolValue
+    case "func":
+        pieces := strings.Split(value.stringValue,",")
+        funcName := pieces[0]
+        funcapp  := pieces[1]
+        var tt TransitType = All
+        if funcapp == "cross" {
+            tt = CrossTransit
+        }
+        if funcapp == "interior" {
+            tt = InteriorTransit
+        }
+        swtch.SwitchState.DevFuncEnabled[funcName] = tt
 	case "drop":
 		swtch.SwitchState.Drop = value.boolValue
 	}
@@ -1743,7 +1770,7 @@ func (swtch *switchDev) DevRmActive(connectID int) {
 }
 
 // devDelay returns the state-dependent delay for passage through the switch, as part of the TopoDev interface.
-func (swtch *switchDev) DevDelay(msg *NetworkMsg, now float64) float64 {
+func (swtch *switchDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
 
     // get the switching delay, independent of any functions.
     // Look for op code in message to over-ride default
@@ -1769,7 +1796,11 @@ func (swtch *switchDev) DevDelay(msg *NetworkMsg, now float64) float64 {
         for metaKey := range msg.MetaData {
             funcHndl, present := swtch.SwitchState.DevExecFuncTbl[metaKey]
             if present {
-                funcDelay = funcHndl(swtch, metaKey, msg, now)
+                // the message transit type needs to align with what the switch is configured for
+                allowed := swtch.SwitchState.DevFuncEnabled[metaKey] 
+                if allowed == All || allowed == transit {
+                    funcDelay = funcHndl(swtch, metaKey, msg, now)
+                } 
                 break
             } 
         }   
@@ -1807,6 +1838,7 @@ type routerState struct {
 	Packets int
 	DevExecOpTbl map[string]OpMethod
 	DevExecFuncTbl map[string]FuncMethod
+    DevFuncEnabled map[string]TransitType
 	DevExecOps map[string]bool
     FuncEndService float64
 }
@@ -1837,6 +1869,7 @@ func createRouterState(routerDesc *RouterDesc) *routerState {
 	rs.DevExecOpTbl = make(map[string]OpMethod)
 	rs.DevExecFuncTbl = make(map[string]FuncMethod)
     rs.DevExecOps = make(map[string]bool)
+    rs.DevFuncEnabled = make(map[string]TransitType)
 
     // copy the mappings of functions to FuncMethods associated with routers of this model
     funcNameList, present := devExecFuncList[routerDesc.Model] 
@@ -1912,6 +1945,19 @@ func (router *routerDev) setParam(param string, value valueStruct) {
 		router.RouterState.Buffer = value.floatValue
 	case "trace":
 		router.RouterState.Trace = value.boolValue
+    case "func":
+        pieces := strings.Split(value.stringValue,",")
+        funcName := pieces[0]
+        funcapp  := pieces[1]
+
+        var tt TransitType = All
+        if funcapp == "cross" {
+            tt = CrossTransit
+        }
+        if funcapp == "interior" {
+            tt = InteriorTransit
+        }
+        router.RouterState.DevFuncEnabled[funcName] = tt
 	case "drop":
 		router.RouterState.Drop = value.boolValue
 	}
@@ -1980,7 +2026,7 @@ func (router *routerDev) DevRmActive(connectID int) {
 	delete(router.RouterState.Active, connectID)
 }
 
-func (router *routerDev) DevDelay(msg *NetworkMsg, now float64) float64 {
+func (router *routerDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
     // get the routing delay, independent of any functions.
     // Look for op code in message to over-ride default
     routeOp := DefaultRouterOp
@@ -2005,9 +2051,12 @@ func (router *routerDev) DevDelay(msg *NetworkMsg, now float64) float64 {
         for metaKey := range msg.MetaData {
             funcHndl, present := router.RouterState.DevExecFuncTbl[metaKey]
             if present {
-                funcDelay = funcHndl(router, metaKey, msg, now)
-                break
-            } 
+                allowed := router.RouterState.DevFuncEnabled[metaKey] 
+                if allowed == All || allowed == transit {
+                    funcDelay = funcHndl(router, metaKey, msg, now)
+                } 
+            }
+            break
         }   
     }
     return opDelay + funcDelay
@@ -2276,6 +2325,17 @@ func alignServiceTime(intrfc *intrfcStruct, time float64, msgLen int) float64 {
 	return roundFloat(float64(ticks+1)*serviceTime-time, rdigits)
 }
 
+func computeTransitType(routePtr *[]intrfcsToDev, stepIdx int) TransitType {
+    route := (*routePtr)
+    intrfc := IntrfcByID[route[stepIdx].dstIntrfcID] 
+	nxtIntrfc := IntrfcByID[route[stepIdx+1].srcIntrfcID]
+    var rtn TransitType = CrossTransit 
+    if intrfc.Faces.Name == nxtIntrfc.Faces.Name {
+        rtn = InteriorTransit
+    }
+    return rtn
+}
+
 func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) any {
 	intrfc := ingressIntrfc.(*intrfcStruct)
 	intrfc.State.IngressTransit = false
@@ -2324,16 +2384,19 @@ func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) 
 		nm.PrArrvl *= (1.0 - prDrop)
 	}
 
-	// get the delay through the device
-	//delay := device.DevDelay(&nmbody, currentTime)
-	delay := device.DevDelay(nm, currentTime)
-	delay = roundFloat(delay, rdigits)
 
 	// advance position along route
 	//nmbody.StepIdx += 1
+	stepIdx := nm.StepIdx+1
+	nxtIntrfc := IntrfcByID[(*nm.Route)[stepIdx].srcIntrfcID]
+    transit := computeTransitType(nm.Route, nm.StepIdx)
+
+	// get the delay through the device
+	//delay := device.DevDelay(&nmbody, currentTime)
+	delay := device.DevDelay(nm, currentTime, transit)
+	delay = roundFloat(delay, rdigits)
+
 	nm.StepIdx += 1
-	//nxtIntrfc := IntrfcByID[(*nmbody.Route)[nmbody.StepIdx].srcIntrfcID]
-	nxtIntrfc := IntrfcByID[(*nm.Route)[nm.StepIdx].srcIntrfcID]
 
 	priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
     vs := vrtime.SecondsToTimePri(delay, priority)
