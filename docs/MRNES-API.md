@@ -1,5 +1,7 @@
 ### **mrnes** API
 
+(last update 14 August 2025)
+
 This document describes the formatting of mrnes model input files, and serves as an API for creating those files.   **mrnes** is a library of data structures and methods that discrete-event simulators such as [**pces**](#https://github.com/ITI/pces) may include to represent the communication of application layer messages they simulate.   The API we document here is for three files.   One describes the topology of the modeled network, the other the time costs associated with performing operations such as routing and switching.
 
 For context, as preparation for this document and an illustration of how **mrnes** can be integrated into another simulation framework,  one should read [MRNES-Introduction](#https://github.com/ITI/mrnes/blob/main/docs/MRNES-Introduction.pdf) and [PCES-Introduction](#https://github.com/ITI/pces/blob/main/docs/PCES-Introduction.pdf) .
@@ -317,6 +319,31 @@ The 'groups' string is assumed to be a comma-separated list of group names, and 
 The modeler may place the parameter assignment statements in any order in the file.  However, before application the lists are ordered, in a 'most general first' ordering.   Specifically, for any given constrained assignment there are a set of devices that satisfy its constraints.   We order the assignments in such a way that for a given parameter P and device type, if the constraints of assignment A1 match a super-set of those which match assignment A2, then A1 appears before A2 in the ordering.  What this means is that if we then step linearly through the post-order listing of assignments and apply each, then a more refined assignment (i.e. one that applies to fewer devices) is applied later, overwriting any earlier assignment.  In this way we can efficiently describe large swathes of assignments, applying parameters by wildcard or broad-brush first, and then refine that assignment more locally where called for.
 
 The dictionaries that describe these assignments are found in file exp.yaml, in an encompassing dictionary ExpCfgDict.
+
+The parameters that **mrnes** can set are, as a function of device type, given in the table below.
+
+| Device Type | Parameter       | Explanation                                                  |
+| ----------- | --------------- | ------------------------------------------------------------ |
+| Network     | latency         | End-to-end latency (in umecs) of a message passing without queueing between devices in a network, when the latency is not otherwise given as time on a wire. |
+| Network     | bandwidth       | Bandwidth (in Mbps) between two devices in the network, used when the devices are not configured in the model to explicitly share a dedicated cable |
+| Network     | capacity        | Capability of the network to carry traffic in aggregate (in Mbps), as opposed to the point-to-point measure of 'bandwidth' |
+| Network     | trace           | Trace information is saved for all traffic passing through the network |
+| Interface   | latency         | Time required for one bit to transit interface               |
+| Interface   | bandwidth       | Bandwidth (in Mbps) supported by the interface               |
+| Interface   | trace           | Trace information is saved for all traffic passing through the interface |
+| Interface   | detailedflow    | Whether the impact of background flows on foreground traffic is computed with a detailed model that explicitly represents each packet in the background flow |
+| Endpoint    | model           | Model identifier for CPU the Endpoint represents             |
+| Endpoint    | cores           | Number of cores available for concurrent processing in the Endpoint |
+| Endpoint    | Interrupt delay | Delay added to model processing of a packet at the Endpoint when its arrival causes an interrupt. Units of usec. |
+| Endpoint    | bckgrndSrv      | Mean service time of a background job at the endpoint        |
+| Endpoint    | BckgrndRate     | Rate (in jobs/sec) that background jobs are introduced at the Endpoint |
+| Endpoint    | trace           | Trace information is saved for all traffic passing through the endpoint |
+| Switch      | model           | Model identifier for device the router represents            |
+| Switch      | func            | Code indicating the switch can add additional processing.  Format of the code is funcName,condition where 'funcName' is a string that identifies the function (and so implicitly the cost of using it), and 'condition' under which the function is applie, which is one of 'cross', 'internal', or '*', representing when a transiting flow crosses network boundaries, is internal to a network, or is not constrained at all. |
+| Switch      | Trace           | Trace information is saved for all traffic passing through the switch |
+| Router      | model           | Model identifier for device the router represents            |
+| Router      | func            | Code indicating the router can add additional processing.  Format of the code is funcName,condition where 'funcName' is a string that identifies the function (and so implicitly the cost of using it), and 'condition' under which the function is applie, which is one of 'cross', 'internal', or '*', representing when a transiting flow crosses network boundaries, is internal to a network, or is not constrained at all. |
+| Router      | Trace           | Trace information is saved for all traffic passing through the router |
 
 **2.1	ExpCfgDict**
 
