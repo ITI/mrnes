@@ -21,6 +21,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"hash/fnv"
 )
 
 // The mrnsbit network simulator is built around two strong assumptions that
@@ -54,6 +55,14 @@ type intPair struct {
 
 type intrfcIDPair struct {
 	prevID, nextID int
+}
+
+type EdgeIntrfcID int
+
+type EdgeIntrfcs struct {
+	EdgeID int
+	srcIntrfcID int
+	dstIntrfcID int
 }
 
 // intrfcQStruct holds information about packets and flows at an interface
@@ -385,7 +394,8 @@ func (np *NetworkPortal) Depart(evtMgr *evtm.EventManager, devName string, nm *N
             found = present 
         } 
         if !found {
-            panic(fmt.Errorf("feed packet to %s unexpected", dstIPStr))
+            fmt.Printf("feed packet to %s unexpected\n", dstIPStr)
+			return
         }
     }
 
@@ -630,6 +640,7 @@ type DFS map[int]intrfcIDPair
 type TopoDev interface {
 	DevName() string              // every device has a unique name
 	DevID() int                   // every device has a unique integer id
+	DevHashID() uint32            // every device has a unique stable id
 	DevType() DevCode             // every device is one of the devCode types
 	DevModel() string             // model (or CPU) of device
 	DevIntrfcs() []*intrfcStruct  // we can get from devices a list of the interfaces they endpt, if any
@@ -658,6 +669,7 @@ type intrfcStruct struct {
 	IP		  net.Addr		  // internal representation of IP address, if any
 	Groups    []string        // list of groups this interface may belong to
 	Number    int             // unique integer id, probably generated automatically
+	HashID    uint32          // unique identifier based on hashing name, device, network faced
 	DevType   DevCode         // device code of the device holding the interface
 	Media     NetworkMedia    // media of the network the interface interacts with
 	Device    TopoDev         // pointer to the device holding the interface
@@ -955,6 +967,7 @@ func linkIntrfcStruct(intrfcDesc *IntrfcDesc) {
 	if len(intrfcDesc.Faces) > 0 {
 		is.Faces = NetworkByName[intrfcDesc.Faces]
 	}
+	is.HashID = hashIntrfcID(is)
 }
 
 // PcktDrop returns a flag indicating whether we're simulating packet drops
@@ -1358,6 +1371,7 @@ type endptDev struct {
 	EndptAccelSched map[string]*TaskScheduler // map of accelerators, indexed by type name
 	EndptAccelModel map[string]string         // accel device name on endpoint mapped to device model for timing
 	EndptID         int                       // unique integer id
+	HashID          uint32                    // unique id based on hash
 	EndptIntrfcs    []*intrfcStruct           // list of network interfaces embedded in the endpt
 	EndptState      *endptState               // a struct holding endpt state
 }
@@ -1509,6 +1523,11 @@ func (endpt *endptDev) DevName() string {
 	return endpt.EndptName
 }
 
+// DevName returns the endpt name, as part of the TopoDev interface
+func (endpt *endptDev) DevHashID() uint32 {
+	return endpt.HashID
+}
+
 // DevID returns the endpt integer id, as part of the TopoDev interface
 func (endpt *endptDev) DevID() int {
 	return endpt.EndptID
@@ -1572,6 +1591,7 @@ type switchDev struct {
 	SwitchGroups  []string        // groups to which the switch may belong
 	SwitchModel   string          // model name, used to identify performance characteristics
 	SwitchID      int             // unique integer id, generated at model-load time
+	HashID        uint32          // unique id based on hash
 	SwitchIntrfcs []*intrfcStruct // list of network interfaces embedded in the switch
 	SwitchState   *switchState    // pointer to the switch's state struct
 }
@@ -1729,6 +1749,11 @@ func (swtch *switchDev) DevName() string {
 	return swtch.SwitchName
 }
 
+// DevHashID returns a stable unique identifier based on hashes of names
+func (swtch *switchDev) DevHashID () uint32 {
+	return swtch.HashID
+}
+
 // DevID returns the switch integer id, as part of the TopoDev interface
 func (swtch *switchDev) DevID() int {
 	return swtch.SwitchID
@@ -1822,6 +1847,7 @@ type routerDev struct {
 	RouterGroups  []string        // list of groups to which the router belongs
 	RouterModel   string          // attribute used to identify router performance characteristics
 	RouterID      int             // unique integer id assigned at model-load time
+	HashID        uint32          // unique id based on hash
 	RouterIntrfcs []*intrfcStruct // list of interfaces embedded in the router
 	RouterState   *routerState    // pointer to the struct of the routers auxiliary state
 }
@@ -1976,6 +2002,11 @@ func (router *routerDev) addIntrfc(intrfc *intrfcStruct) {
 // DevName returns the router name, as part of the TopoDev interface
 func (router *routerDev) DevName() string {
 	return router.RouterName
+}
+
+// DevHashID returns a unique stable identifier based on hashes of names
+func (router *routerDev) DevHashID() uint32 {
+	return router.HashID
 }
 
 // DevID returns the switch integer id, as part of the TopoDev interface
@@ -2669,3 +2700,34 @@ func SimPause(evtMgr *evtm.EventManager, context any, data any) any {
     return nil
 }
 
+func hashID(dev TopoDev) uint32 {
+	h32a := fnv.New32a()
+	h32a.Write([]byte(DevCodeToStr(dev.DevType())))
+	h32a.Write([]byte(dev.DevName()))
+	
+	intrfcs  := []string{}
+	networks := []string{}
+
+	for _, intrfc := range dev.DevIntrfcs() {
+		intrfcs = append(intrfcs, intrfc.Name)
+		networks = append(networks, intrfc.Faces.Name)	
+	}
+	sort.Strings(intrfcs)
+	sort.Strings(networks)
+
+	for idx := range intrfcs {
+		h32a.Write([]byte(intrfcs[idx]))
+		h32a.Write([]byte(networks[idx]))
+	}
+
+	return h32a.Sum32()	
+}
+
+func hashIntrfcID(intrfc *intrfcStruct) uint32 {
+	h32a := fnv.New32a()
+	h32a.Write([]byte("Interface"))
+	h32a.Write([]byte(intrfc.Device.DevName()))
+	h32a.Write([]byte(intrfc.Name))
+	h32a.Write([]byte(intrfc.Faces.Name))
+	return h32a.Sum32()	
+}

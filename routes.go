@@ -4,16 +4,12 @@ package mrnes
 
 import (
 	"fmt"
-	"gonum.org/v1/gonum/graph"
-	"gonum.org/v1/gonum/graph/path"
-	"gonum.org/v1/gonum/graph/simple"
-	"math"
-	"strconv"
-	"strings"
+	"container/heap"
+	"sort"
 )
 
 // The general approach we use is to convert a MrNesBits representation of the network
-// into the data structures used by a graph package that has built-in path discovery algorithms.
+// into the data structures used by a shortest path algorithm we provide.
 // Weighting each edge by 1, a shortest path minimizes the number of hops, which is sort of what
 // local routing like OSPF does.
 //   The network representation from MrNesbits represents devices (Endpt, Switch, Router), with
@@ -21,127 +17,51 @@ import (
 // between them.  After a path is computed from device to device to device ... we discover the identity
 // of the interface through which the path accesses the device, and report that as part of the path.
 //
-//   The Dijsktra algorithm we call computes a tree of shortest paths from a named node.
-// so then if we want the shortest path from src to dst, we either compute such a tree rooted in
-// src, or look up from a cached version of an already computed tree the sequence of nodes
-// between src and dst, inclusive. Failing that we look for a known path from dst to src, which
-// will by symmetry be the reversed path of what we want.
+//   The Dijsktra algorithm we call is bidirectional, searching forward from the source node
+// and backwards from the destination node until they meet.  The shortest path is computed 
+// and cached, indexed by the pair of source/destination node ids.
 
-// ShowPath returns a string that lists the names of all the network devices on a
-// path. The input arguments are the source and destination device ids, a dictionary holding string
-// names as a function of device id, representation the path, and a flag indicating whether the path
-// is from src to dst, or vice-versa
-func ShowPath(src int, dest int, idToName map[int]string, thru map[int]int,
-	forwardDirection bool) string {
 
-	// sequence will hold the names of the devices on the path, in the reverse order they are visited
-	sequence := make([]string, 0)
-	here := dest
-
-	// the 'thru' map identifies the point-to-point connections on the path, in reverse order
-	// (a result of the algorithm used to discover the path).
-	// Loop until the path discovered backwards takes us to the source
-	for here != src {
-		sequence = append(sequence, idToName[here])
-		here = thru[here]
-	}
-	sequence = append(sequence, idToName[src])
-
-	// put the sequence of device names into the pathString list. If input
-	// argument forwardDirection is true then the order we want in sequence is in reverse
-	// order in sequence.
-	pathString := make([]string, 0)
-	if forwardDirection {
-		for idx := len(sequence) - 1; idx > -1; idx-- {
-			pathString = append(pathString, sequence[idx])
-		}
-	} else {
-		pathString = append(pathString, sequence...)
-	}
-
-	return strings.Join(pathString, ",")
-}
-
-// the gNodes data structure implements a graph representation of the MrNesbits network
-// in a form that lets us use the graph module.
-// gNodes[i] refers to the MrNesbits network device with id i
-var gNodes map[int]simple.Node
-
+// The primary index for caching a path is an rtSrc, where the srcIntrfc flag is included for reference
 type rtSrc struct {
     srcID int
     srcIntrfc bool
 }
 
-// cachedSP saves the resultof computing shortest-path trees.
-// The key is the device id of the path source, the value is the graph/path representation of the tree
-var cachedSP map[rtSrc]path.Shortest
+// getSP returns the shortest path from the source to destination, using
+// bidirectional Dijsktra's algorithm
+func getSP(srcID, dstID int, intrfc bool, GP []Graph) []int {
 
-// buildconnGraph returns a graph.Graph data structure built from
-// a MrNesbits representation of a node id and a list of node ids of
-// network devices it connects to.
-func buildconnGraph(edges map[int][]int) graph.Graph {
-	gNodes   = make(map[int]simple.Node)
-	cachedSP = make(map[rtSrc]path.Shortest)
-	connGraphBuilt = false
-	// connGraph := simple.NewWeightedUndirectedGraph(0, math.Inf(1))
-	connGraph := simple.NewWeightedDirectedGraph(0, math.Inf(1))
-	for nodeID := range edges {
-		_, present := gNodes[nodeID]
-		if present {
-			continue
-		}
-		gNodes[nodeID] = simple.Node(nodeID)
+	// use bidirectional Dijkstra's algorithm, search in the forward direction from the source
+	// and in the backward direction from the destination
+	best, meet, parentF, parentB := BiDijkstra(GP[0], GP[1], srcID, dstID)
+
+	// make sure we found a path
+	if best == inf() || meet == -1 {
+		fmt.Printf("route from %d to %d is unreachable\n", srcID, dstID)
+		return []int{}
 	}
 
-	// transform the expression of edges input list to edges in the graph module representation
+	// reconstruct the path from the two directions
+	path := buildPath(parentF, parentB, srcID, dstID, meet)
 
-	// MrNesbits device id and list of ids of edges it connects to
-	for nodeID, edgeList := range edges {
-		// for every neighbor in that list
-		for _, nbrID := range edgeList {
-			// represent the edge (with weight 1) in the form that the graph module represents it
-            if directedIDToDevID[nodeID] == directedIDToDevID[nbrID] {  
-			    weightedEdge := simple.WeightedEdge{F: gNodes[nodeID], T: gNodes[nbrID], W: 0.0}
-			    connGraph.SetWeightedEdge(weightedEdge)
-            } else {
-			    weightedEdge := simple.WeightedEdge{F: gNodes[nodeID], T: gNodes[nbrID], W: 1.0}
-			    connGraph.SetWeightedEdge(weightedEdge)
-            }
-		}
-	}
-	// set the flag to show we've done it and so don't need to do it again
-	connGraphBuilt = true
-	return connGraph
-}
+    if path == nil {
+		fmt.Printf("route from %d to %d is unreachable\n", srcID, dstID)
+        return []int{}
+    }
 
-// getSPTree returns the shortest path tree rooted in input argument 'from' from
-// tree 'connGraph'.  If the tree is found in the cache it is returned, if not it is computed, saved, and returned.
-func getSPTree(from int, intrfc bool, connGraph graph.Graph) path.Shortest {
-	// look for existence of tree already
-    rtIdx := rtSrc{srcID:from, srcIntrfc:intrfc}
-	spTree, present := cachedSP[rtIdx]
-	if present {
-		// yes, we're done
-		return spTree
-	}
-
-	// let graph/path.DijkstraFrom compute the tree. The first argument
-	// is the root of the tree, the second is the graph
-	spTree = path.DijkstraFrom(gNodes[from], connGraph)
-
-	// save (using the MrNesbits identity for the node) and return
-	cachedSP[rtIdx] = spTree
-
-	return spTree
+	// the path returned is a sequence of node ids of graph nodes the shortest path follows
+	return path
 }
 
 // convertNodeSeq extracts the MrNesbits network device ids from a sequence of graph nodes
-// (e.g. like a path) and returns that list
-func convertNodeSeq(nsQ []graph.Node) []int {
+// (e.g. like a path) and returns that list.  Used to turn a path from a directed graph that
+// may have nodes representing interfaces into a sequence of nodes in the undirected graph
+// (meaning that every node refers to a device)
+func convertNodeSeq(nsQ []int) []int {
 	rtn := []int{}
     var prevNodeID int = -1
-	for _, node := range nsQ {
-		nodeID, _ := strconv.Atoi(fmt.Sprintf("%d", node))
+	for _, nodeID := range nsQ {
 
         // skip when adjacent nodes are pointing to the same device
         if prevNodeID > -1 && directedIDToDevID[prevNodeID] == directedIDToDevID[nodeID] {
@@ -165,25 +85,17 @@ func convertNodeSeq(nsQ []graph.Node) []int {
 // once the connection graph is constructed.
 var connGraphBuilt bool
 
-// connGraph is the path/graph representation of the mrnes network graph
-var connGraph graph.Graph
-
-
-func swapOutIntrfcID(nodeSeq []graph.Node, dstID int, reverse bool) {
-    lastNodeIdx := len(nodeSeq)-1
-    if reverse {
-        lastNodeIdx = 0
-    }
-    // replace last entry
-    nodeSeq[lastNodeIdx] = simple.Node(dstID)
-}
+// connGraph is the path/graph representation of the mrnes network graph.
+// There are two representations, a forward one and and a backward one, to support
+// the bidirectional approach to shortest path discovery
+var connGraph []Graph
 
 // routeFrom returns the shortest path (as a sequence of network device identifiers)
 // from the named source to the named destination, through the provided graph (in mrnes
 // format of device ids).  toIntrfc is true when we are routing to a specific interface
 // as we will when routing to an IP address, in which case dstID is an interface ID
-//
 func routeFrom(srcID int, edges map[int][]int, dstID int, srcIntrfc, dstIntrfc bool) []int {
+
 	// make sure we've built the path/graph respresentation
 	if !connGraphBuilt {
 		// buildconnGraph creates the graph, and sets the connGraphBuilt flag
@@ -191,36 +103,14 @@ func routeFrom(srcID int, edges map[int][]int, dstID int, srcIntrfc, dstIntrfc b
 	}
 
 	// nodeSeq holds the desired path expressed as a sequence of path/graph nodes
-	var nodeSeq []graph.Node
+	nodeSeq := getSP(srcID, dstID, srcIntrfc, connGraph)
 
-	// route holds the desired path expressed as a sequence of mrnes device ids,
-	// ultimately what routeFrom returns
-	var route []int
-
-	// if we have already an spTree rooted in srcID we can use it.
-    rtIdx := rtSrc{srcID:srcID, srcIntrfc:srcIntrfc}
-
-	spTree, present := cachedSP[rtIdx]
-
-	if present {
-		// get the path through the tree to the node with label dstID
-		// (representing the MrNesbits device with that label)
-		nodeSeq, _ = spTree.To(int64(dstID))
-    } else {
-        // get spTree rooted in srcID
-        spTree = getSPTree(srcID, srcIntrfc, connGraph)
-
-        // get the path as a sequence of graph nodes, convert to a sequence of MrNesbits device id values
-        nodeSeq, _ = spTree.To(int64(dstID))
-    }
-
-
-    // if the source is a specified interface, then the first element in the nodeSeq
+    // If the source is a specified interface, then the first element in the nodeSeq
     // sequence should be replaced by the directed source node that contains it 
     if srcIntrfc {
-        directedIntrfcID, _ := strconv.Atoi(fmt.Sprintf("%d", nodeSeq[0]))
+        directedIntrfcID := nodeSeq[0]
         directedSrcID := directedNodes[directedIntrfcID].i
-        nodeSeq[0] = simple.Node(directedSrcID)
+        nodeSeq[0] = directedSrcID
     } 
 
     // if the destination is not a specified interface, then the
@@ -229,15 +119,14 @@ func routeFrom(srcID int, edges map[int][]int, dstID int, srcIntrfc, dstIntrfc b
         // the last node in the sequence is an interface node that should be replaced
         // by a node representing the destination node the interface is attached to    
         lastIdx := len(nodeSeq)-1  
-        directedIntrfcID, _ := strconv.Atoi(fmt.Sprintf("%d", nodeSeq[lastIdx]))
+        directedIntrfcID := nodeSeq[lastIdx]
         directedDstID := directedNodes[directedIntrfcID].i
-        nodeSeq[lastIdx] = simple.Node(directedDstID)
+        nodeSeq[lastIdx] = directedDstID
         nodeSeq = nodeSeq[:lastIdx+1]
     }
 
 	// convert the sequence of graph/path nodes to a sequence of MrNesbits device ids
-	route = convertNodeSeq(nodeSeq)
-	return route
+	return convertNodeSeq(nodeSeq)
 }
 
 // rtEndpts holds the IDs of the starting and ending points of a route
@@ -281,10 +170,6 @@ func findRoute(srcID, dstID int, srcIntrfc, dstIntrfc bool) *[]intrfcsToDev {
 		return rt
 	}
 
-	// routeFrom will return a sequence of device IDs, which
-	// need to expanded to carry all of the information about a routing
-	// step that is expected when traversing a route.  Use the directed graph
-    // representation to avoid having endpts be transit devices in routes
     var directedDstID int
     var directedSrcID int
 
@@ -306,6 +191,10 @@ func findRoute(srcID, dstID int, srcIntrfc, dstIntrfc bool) *[]intrfcsToDev {
         directedSrcID = devIDToDirectedID[srcID][0]
     }
 
+	// routeFrom will return a sequence of device IDs, which
+	// need to expanded to carry all of the information about a routing
+	// step that is expected when traversing a route.  Use the directed graph
+    // representation to avoid having endpts be transit devices in routes
 	route := routeFrom(directedSrcID, directedTopoGraph, directedDstID, srcIntrfc, dstIntrfc)
 
 	// struct intrfcsToDev describes a step in the route
@@ -330,10 +219,240 @@ func findRoute(srcID, dstID int, srcIntrfc, dstIntrfc bool) *[]intrfcsToDev {
 		// }
 		networkID := dstIntrfc.Faces.Number
 
-		istp := intrfcsToDev{srcIntrfcID: srcIntrfcID, dstIntrfcID: dstIntrfcID, netID: networkID, devID: devID}
+		istp := intrfcsToDev{srcIntrfcID: srcIntrfcID, dstIntrfcID: dstIntrfcID, 
+			netID: networkID, devID: devID}
 		routePlan = append(routePlan, istp)
 	}
 	pcktRtCache[endpoints] = &routePlan
-
 	return &routePlan
 }
+
+
+// data structures and code for bidirectional Dijkstra's shortest path algorithm
+
+
+type Edge struct {
+	to     int
+	weight int64
+	Active bool		// allow for being disabled, in the future, currently always true
+}
+
+// there will be two graphs, each a mapping from node id to list of nodes it reaches
+type Graph [][]Edge
+
+
+// Prioirty queue stuff
+type Item struct {
+	node int
+	dist int64
+}
+
+type PriorityQueue []Item
+
+func (pq PriorityQueue) Len() int           { return len(pq) }
+
+// the tie-breaker on Less assures determinism in selection of min-cost route when there are
+// multiple choices possible. The id2hash dictionary gives access to unique ids for the graph nodes
+// that will not change in multiple runs with the same topology.
+func (pq PriorityQueue) Less(i, j int) bool { 
+	return pq[i].dist < pq[j].dist || (pq[i].dist == pq[j].dist && id2hash[pq[i].node] < id2hash[pq[j].node])
+} 
+ 
+func (pq PriorityQueue) Swap(i, j int)      { pq[i], pq[j] = pq[j], pq[i] }
+func (pq *PriorityQueue) Push(x any)        { *pq = append(*pq, x.(Item)) }
+func (pq *PriorityQueue) Pop() any {
+	old := *pq
+	n := len(old)
+	it := old[n-1]
+	*pq = old[:n-1]
+	return it
+}
+func (pq PriorityQueue) MinDist() int64 {
+	if len(pq) == 0 {
+		return inf()
+	}
+	return pq[0].dist
+}
+
+// ---------- Helpers ----------
+
+func inf() int64 { return 1<<63 - 1 }
+
+// Reconstruct s -> meet using parentF, and meet -> t using parentB (on reverse search)
+func buildPath(parentF, parentB []int, s, t, meet int) []int {
+	// forward part: s ... meet
+	fwd := []int{}
+	for v := meet; v != -1; v = parentF[v] {
+		fwd = append(fwd, v)
+		if v == s {
+			break
+		}
+	}
+	if fwd[len(fwd)-1] != s {
+		return nil
+	}
+	// reverse fwd to get s..meet
+	for i, j := 0, len(fwd)-1; i < j; i, j = i+1, j-1 {
+		fwd[i], fwd[j] = fwd[j], fwd[i]
+	}
+
+	// backward part: meet ... t
+	// parentB[x] is the predecessor of x in the backward search
+	// (i.e., in reversed graph), so following parentB from meet walks toward t.
+	bwd := []int{}
+	for v := parentB[meet]; v != -1; v = parentB[v] {
+		bwd = append(bwd, v)
+		if v == t {
+			break
+		}
+	}
+	if len(bwd) > 0 && bwd[len(bwd)-1] != t {
+		return nil
+	}
+
+	return append(fwd, bwd...)
+}
+
+// BiDijkstra computes data structures from which a least-cost path can be constructed
+// based on shortest path exploration forward from the source and shortest path exploration backwards
+// from the destination
+func BiDijkstra(gF, gR Graph, s, t int) (best int64, meet int, parentF, parentB []int) {
+	n := len(gF)
+	best = inf()
+	meet = -1
+
+	distF := make([]int64, n)
+	distB := make([]int64, n)
+	parentF = make([]int, n)
+	parentB = make([]int, n)
+	visF := make([]bool, n)
+	visB := make([]bool, n)
+
+	for i := 0; i < n; i++ {
+		distF[i], distB[i] = inf(), inf()
+		parentF[i], parentB[i] = -1, -1
+	}
+
+	distF[s] = 0
+	distB[t] = 0
+
+	pqF := &PriorityQueue{}
+	pqB := &PriorityQueue{}
+	heap.Init(pqF)
+	heap.Init(pqB)
+	heap.Push(pqF, Item{node: s, dist: 0})
+	heap.Push(pqB, Item{node: t, dist: 0})
+
+	relaxBest := func(v int) {
+		if distF[v] != inf() && distB[v] != inf() {
+			d := distF[v] + distB[v]
+			if d < best {
+				best = d
+				meet = v
+			}
+		}
+	}
+
+	for pqF.Len() > 0 || pqB.Len() > 0 {
+		// Stopping rule: if the smallest possible new path
+		// can't beat what we already have, we're done.
+		if pqF.MinDist() + pqB.MinDist() > best {
+			break
+		}
+
+		// Expand the side with the smaller frontier key
+		if pqF.MinDist() <= pqB.MinDist() {
+			// forward step
+			cur := heap.Pop(pqF).(Item)
+			u := cur.node
+			if cur.dist != distF[u] {
+				continue
+			}
+			if visF[u] {
+				continue
+			}
+			visF[u] = true
+
+			relaxBest(u)
+
+			for _, e := range gF[u] {
+
+				// skip inactive edges
+				if !e.Active {
+					continue
+				}
+				nd := distF[u] + e.weight
+				if nd < distF[e.to] {
+					distF[e.to] = nd
+					parentF[e.to] = u
+					heap.Push(pqF, Item{node: e.to, dist: nd})
+				}
+			}
+		} else {
+			// backward step on reversed graph
+			cur := heap.Pop(pqB).(Item)
+			u := cur.node
+			if cur.dist != distB[u] {
+				continue
+			}
+			if visB[u] {
+				continue
+			}
+			visB[u] = true
+
+			relaxBest(u)
+
+			for _, e := range gR[u] { // edges in reversed graph
+				if !e.Active {
+					continue
+				}
+
+				nd := distB[u] + e.weight
+				if nd < distB[e.to] {
+					distB[e.to] = nd
+					parentB[e.to] = u
+					heap.Push(pqB, Item{node: e.to, dist: nd})
+				}
+			}
+		}
+	}
+
+	return best, meet, parentF, parentB
+}
+
+
+// buildconnGraph creates the forward and backward graph for the min-cost path calculation
+func buildconnGraph(edges map[int][]int) []Graph {
+	// forward graph
+	nodes := len(edges)
+	gF    := make(Graph, nodes)
+	gR    := make(Graph, nodes)
+
+	nodeList := make([]int, 0)
+	for nodeID := range edges {
+		nodeList = append(nodeList, nodeID)
+	}
+	sort.Ints(nodeList)
+
+	for nodeID := range nodeList {
+		gF[nodeID] = make([]Edge,0)
+		gR[nodeID] = make([]Edge,0)
+	}
+
+	for _, nodeID := range nodeList {
+		edgeList := edges[nodeID]
+		for _, nbrID := range edgeList {
+			wgt := int64(0)
+			if directedIDToDevID[nodeID] != directedIDToDevID[nbrID] {
+				wgt = 1
+			}
+			weightedEdge := Edge{to: nbrID, weight: wgt, Active: true}
+			gF[nodeID] = append(gF[nodeID], weightedEdge)
+			weightedEdge = Edge{to: nodeID, weight: wgt, Active: true}
+			gR[nodeID] = append(gR[nodeID], weightedEdge)
+		}
+	}
+	connGraphBuilt = true
+	return []Graph{gF, gR}
+}
+

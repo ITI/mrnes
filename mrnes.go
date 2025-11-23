@@ -70,6 +70,8 @@ var FeedDescList []*FeedDesc
 var FeedActive bool
 var InputDir string
 
+var id2hash map[int]uint32 = make(map[int]uint32)
+
 // set up an empty method to test against when looking to follow the link to the FuncMethod
 func emptyFuncMethod(topo TopoDev, arg string, msg *NetworkMsg, now float64) float64 {
 	return 0.0
@@ -871,6 +873,10 @@ func connectDirectedIDs(dtg map[int][]int, dev1IntrfcID, dev2IntrfcID int) {
         dtg[directedDev1IntrfcID] = make([]int,0)
     }
     dtg[directedDev1IntrfcID] = append(dtg[directedDev1IntrfcID], directedDev2IntrfcID)
+
+	id2hash[directedDev1IntrfcID] = IntrfcByID[dev1IntrfcID].HashID
+	id2hash[directedDev2IntrfcID] = IntrfcByID[dev2IntrfcID].HashID
+
 } 
 
 // connectIDs remembers the asserted communication linkage between
@@ -894,6 +900,9 @@ func connectIDs(tg map[int][]int, id1, id2, intrfc1, intrfc2 int) {
 		tg[id2] = append(tg[id2], id1)
 	}
 	routeStepIntrfcs[intPair{i: id1, j: id2}] = intPair{i: intrfc1, j: intrfc2}
+
+	id2hash[id1] = TopoDevByID[id1].DevHashID()
+	id2hash[id2] = TopoDevByID[id2].DevHashID()
 }
 
 // createTopoReferences reads from the input TopoCfg file to create references
@@ -1150,6 +1159,18 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 		}
 	}
 
+	for _, eptDev := range EndptDevByID {
+		eptDev.HashID = hashID(eptDev)
+	}
+		
+	for _, rtrDev := range RouterDevByID {
+		rtrDev.HashID = hashID(rtrDev)
+	}
+	for _, swtchDev := range SwitchDevByID {
+		swtchDev.HashID = hashID(swtchDev)
+	}
+		
+
 	// networks have slices with pointers with things that
 	// we know now are initialized, so can finish the initialization
 
@@ -1352,3 +1373,4 @@ func InitializeBckgrnd(evtMgr *evtm.EventManager) {
 		InitializeBckgrndEndpt(evtMgr, endptDev)
 	}
 }
+
