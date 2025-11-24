@@ -226,6 +226,7 @@ const (
 )
 
 var msrArrivals bool = false
+var HashSeed string = ""
 
 // FlowAction describes the reason for the flow message, that it is starting, ending, or changing the request rate
 type FlowAction int
@@ -2300,15 +2301,15 @@ func exitEgressIntrfc(evtMgr *evtm.EventManager, egressIntrfc any, data any) any
 	// log the completed departure
 	net.LogNetEvent(vtDepartTime, nm, "enter")
 
-	priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
-
 	// remember that we passed through this interface
 	nm.prevIntrfcID = intrfc.Number
 
 	// pass time of last message from this interface to the destination,
 	// as this will be used at next interface for constructing
 	// strm arrival times that are synchronized with the foreground packet sends
-    vs := vrtime.SecondsToTimePri(netDelay, priority)
+    vs := vrtime.SecondsToTime(netDelay)
+	vs.Priority = int64(intrfc.Device.DevRng().RandInt(1, 1000000))
+
 	//evtMgr.Schedule(nxtIntrfc, *nm, enterIngressIntrfc, vs)
 	evtMgr.Schedule(nxtIntrfc, nm, enterIngressIntrfc, vs)
 
@@ -2429,8 +2430,9 @@ func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) 
 
 	nm.StepIdx += 1
 
-	priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
-    vs := vrtime.SecondsToTimePri(delay, priority)
+    vs := vrtime.SecondsToTime(delay)
+	vs.Priority = int64(intrfc.Device.DevRng().RandInt(1, 1000000))
+
 	//evtMgr.Schedule(nxtIntrfc, nmbody, enterEgressIntrfc, vs)
 	evtMgr.Schedule(nxtIntrfc, nm, enterEgressIntrfc, vs)
 	return nil
@@ -2477,12 +2479,12 @@ func enterIntrfcService(evtMgr *evtm.EventManager, context any, data any) any {
 	// schedule the message delivery on the 'other side' of the interface.
 	// The event handler to schedule depends on whether the passage is egress or ingress
 	if ingress {
-		priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
-        vs := vrtime.SecondsToTimePri(latency, priority)
+        vs := vrtime.SecondsToTime(latency)
+		vs.Priority = int64(intrfc.Device.DevRng().RandInt(1, 1000000))
 		evtMgr.Schedule(intrfc, nm, arriveIngressIntrfc, vs)
 	} else {
-		priority := int64(intrfc.Device.DevRng().RandInt(1, 1000000))
-        vs := vrtime.SecondsToTimePri(latency, priority)
+        vs := vrtime.SecondsToTime(latency)
+		vs.Priority = int64(intrfc.Device.DevRng().RandInt(1, 1000000))
 		evtMgr.Schedule(intrfc, nm, exitEgressIntrfc, vs)
 	}
 
@@ -2700,6 +2702,7 @@ func SimPause(evtMgr *evtm.EventManager, context any, data any) any {
     return nil
 }
 
+
 func hashID(dev TopoDev) uint32 {
 	h32a := fnv.New32a()
 	h32a.Write([]byte(DevCodeToStr(dev.DevType())))
@@ -2720,6 +2723,10 @@ func hashID(dev TopoDev) uint32 {
 		h32a.Write([]byte(networks[idx]))
 	}
 
+	// control determinism
+	if len(HashSeed) > 0 {
+		h32a.Write([]byte(HashSeed))
+	}
 	return h32a.Sum32()	
 }
 
@@ -2729,5 +2736,11 @@ func hashIntrfcID(intrfc *intrfcStruct) uint32 {
 	h32a.Write([]byte(intrfc.Device.DevName()))
 	h32a.Write([]byte(intrfc.Name))
 	h32a.Write([]byte(intrfc.Faces.Name))
+
+	// control determinism
+	if len(HashSeed) > 0 {
+		h32a.Write([]byte(HashSeed))
+	}
 	return h32a.Sum32()	
 }
+
