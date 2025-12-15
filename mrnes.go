@@ -5,12 +5,12 @@ import (
 	"github.com/iti/evt/evtm"
 	"github.com/iti/evt/vrtime"
 	"github.com/iti/rngstream"
-	"golang.org/x/exp/slices"
     "path/filepath"
 	"math"
 	"path"
 	"sort"
 	"strconv"
+	"slices"
 )
 
 // opTimeDesc holds data describing the time required to perform a device operation,
@@ -77,15 +77,26 @@ func emptyFuncMethod(topo TopoDev, arg string, msg *NetworkMsg, now float64) flo
 	return 0.0
 }
 
+// computeMethod is a default method to call to add delay to packets passing through
+// switches and routers
 func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) float64 {
+
+	// basic service delay
     serviceTime :=  DelayThruDevice(topo.DevModel(), funcName, msg.MsgLen, false)
     startService := now
     var newEndService float64
+
     if topo.DevType() == SwitchCode {
         switchDev := topo.(*switchDev)
+
+		// look to see if a prior packet is still receiving service with the add-on delay
         if now < switchDev.SwitchState.FuncEndService {
+
+			// so the service for this packet starts with the end of the service of the last
+			// packet in queue for the added service
             startService = switchDev.SwitchState.FuncEndService
         }
+
         // figure delay due to waiting for background flows that arrive ahead of it
         // mean number in system is rho + (0.5)*(rho^2/(1-rho)), which
         // we multiply times the serviceTime
@@ -98,9 +109,14 @@ func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) 
         meanInSys := rho + 0.5*(rho*rho/(1.0-rho))
         newEndService = startService+serviceTime*(1.0 + meanInSys)
         switchDev.SwitchState.FuncEndService = newEndService
+
     } else {
         routerDev := topo.(*routerDev)
+
+		// look to see if a prior packet is still receiving service with the add-on delay
         if now < routerDev.RouterState.FuncEndService {
+			// so the service for this packet starts with the end of the service of the last
+			// packet in queue for the added service
             startService = routerDev.RouterState.FuncEndService
         }
         var Lambda float64
@@ -113,6 +129,7 @@ func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) 
 
         routerDev.RouterState.FuncEndService = newEndService
     }
+	// return the delay until the extra service is completed
     return newEndService-now 
 }
 
@@ -120,7 +137,6 @@ func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) 
 // code for which there is a function
 var devExecFuncList map[string][]string
 var devExecOpList map[string][]string
-//var devExecFuncTbl map[string]FuncMethod = map[string]FuncMethod{"compute": computeMethod}
 var devExecFuncTbl map[string]FuncMethod = map[string]FuncMethod{"compute": computeMethod}
 var devExecOpTbl map[string]OpMethod = make(map[string]OpMethod)
 
@@ -789,21 +805,31 @@ var TopoDevByName map[string]TopoDev
 
 var topoGraph map[int][]int
 
+var graphNodeCount int 
+
+func initNewNodeID(start int) {
+	graphNodeCount = start
+}
+
+func newNodeID() int {
+	rtn := graphNodeCount
+	graphNodeCount += 1
+	return rtn
+}
+
 // indices of directedTopoGraph are ids derived from position in directedNodes slide
 var directedTopoGraph map[int][]int
 
 // index of the directed node is its identity.  The 'i' component of the intPair is its devID, j is 0 if the source, 1 if dest
-var directedNodes []intPair
+var directedNodes map[int]intPair 
 var directedNodeType map[int]string
 
 // index is devID, i compoment of intPair is directed id of source, j is directed id of destination
-// var devIDToDirectedID map[int]intPair
 var devIDToDirectedID map[int][]int
 
 var directedIDToDevID map[int]int
-var ingressIntrfcIDToDirectedID map[int]int
-var egressIntrfcIDToDirectedID map[int]int
-var directedNodeIntrfcs map[int][]int
+var ingressIntrfcIDByIntrfcID map[int]int
+var egressIntrfcIDByIntrfcID map[int]int
 
 var NumIDs int = 0
 
@@ -855,28 +881,76 @@ func GetExperimentNetDicts(dictFiles map[string]string) (*TopoCfg, *DevExecList,
 	return tc, del, xd, xdx
 }
 
-func connectDirectedIDs(dtg map[int][]int, dev1IntrfcID, dev2IntrfcID int) {
-
+func connectIntrfcs(dtg map[int][]int, dev1IntrfcID, dev2IntrfcID int) {
     // point the dev1IntrfcID interface node to the dev2IntrfcID node
-    directedDev1IntrfcID, present1 := egressIntrfcIDToDirectedID[dev1IntrfcID]
-    if !present1 {
-        panic(fmt.Errorf("failure to find directID for egress interface"))
-    }
+    dev1EgressIntrfcID    := egressIntrfcIDByIntrfcID[ dev1IntrfcID ]
+    dev2IngressIntrfcID   := ingressIntrfcIDByIntrfcID[ dev2IntrfcID ]
 
-    directedDev2IntrfcID, present2 := ingressIntrfcIDToDirectedID[dev2IntrfcID]
-    if !present2 {
-        panic(fmt.Errorf("failure to find directID for ingress interface"))
-    }
-
-    _, present3 := dtg[directedDev1IntrfcID]
+    _, present3 := dtg[ dev1EgressIntrfcID ]
     if !present3 {
-        dtg[directedDev1IntrfcID] = make([]int,0)
+        dtg[ dev1EgressIntrfcID ] = make([]int,0)
     }
-    dtg[directedDev1IntrfcID] = append(dtg[directedDev1IntrfcID], directedDev2IntrfcID)
 
-	id2hash[directedDev1IntrfcID] = IntrfcByID[dev1IntrfcID].HashID
-	id2hash[directedDev2IntrfcID] = IntrfcByID[dev2IntrfcID].HashID
+	if !slices.Contains(dtg[ dev1EgressIntrfcID ], dev2IngressIntrfcID) {
+		dtg[ dev1EgressIntrfcID ] = append(dtg[ dev1EgressIntrfcID ], dev2IngressIntrfcID)
+	}
+	intrfc, present := IntrfcByID[ dev1EgressIntrfcID ]
+	if present { 
+		id2hash[ dev1EgressIntrfcID ] = intrfc.HashID
+	}
+}
 
+// disconnectDirectedIDs removes the IDs of the named interfaces as links 
+func disconnectIntrfcs(dtg map[int][]int, dev1Intrfc, dev2Intrfc *intrfcStruct) bool {
+
+	dev1EgressIntrfcID  := egressIntrfcIDByIntrfcID[ dev1Intrfc.Number ]
+	dev2IngressIntrfcID := ingressIntrfcIDByIntrfcID[ dev2Intrfc.Number ]
+
+	idx := slices.Index(dtg[ dev1EgressIntrfcID ], dev2IngressIntrfcID)
+	if idx > -1 {
+		dtg[ dev1EgressIntrfcID ] = append(dtg[ dev1EgressIntrfcID ][:idx],
+			dtg[ dev1EgressIntrfcID ][idx+1:]...)
+		return true
+	}
+	return false	
+}
+
+// remove the representation of an interface from the directed graph
+func rmDirectedIntrfc(dtg map[int][]int, devIntrfcID int) {
+
+	// find the device that holds the interfae
+	devID := IntrfcByID[devIntrfcID].Device.DevID()
+
+	// get the directed nodes representing the device
+	directedIDs := devIDToDirectedID[devID]
+	egressDevID := directedIDs[0]
+
+	// get the ingress and egress representations of the interface
+    egressIntrfcID  := egressIntrfcIDByIntrfcID[ devIntrfcID ]
+    ingressIntrfcID := egressIntrfcIDByIntrfcID[ devIntrfcID ]
+
+	// remove the nodes represented interface from directed graph
+	delete(directedTopoGraph, egressIntrfcID)
+	delete(directedTopoGraph, ingressIntrfcID)
+
+	// get rid of the type descriptions for both interface representations
+	delete(directedNodeType, ingressIntrfcID)
+	delete(directedNodeType, egressIntrfcID)
+
+	// get rid of the connections they express in the directed graph
+	delete(directedNodes, ingressIntrfcID)
+	delete(directedNodes, egressIntrfcID)
+
+	// get rid of their representation in the lookup
+	delete(ingressIntrfcIDByIntrfcID, devIntrfcID)
+	delete(egressIntrfcIDByIntrfcID, devIntrfcID)
+
+	// egressDev points to egressIntrfc
+	idx := slices.Index(directedTopoGraph[ egressDevID ], egressIntrfcID)
+	if idx > -1 {
+		directedTopoGraph[ egressDevID ] = append(directedTopoGraph[ egressDevID ][:idx],
+			directedTopoGraph[ egressDevID ][idx+1:]...)
+	}
 } 
 
 // connectIDs remembers the asserted communication linkage between
@@ -891,18 +965,366 @@ func connectIDs(tg map[int][]int, id1, id2, intrfc1, intrfc2 int) {
 	}
 
 	// add id2 to id1's list of peers, if not already present
-	if !slices.Contains(tg[id1], id2) {
-		tg[id1] = append(tg[id1], id2)
+	_, present := tg[id1] 
+	if present {
+		if !slices.Contains(tg[id1], id2) {
+			tg[id1] = append(tg[id1], id2)
+		}
+	} else {
+		tg[id1] = []int{id2}
 	}
 
 	// add id1 to id2's list of peers, if not already present
-	if !slices.Contains(tg[id2], id1) {
-		tg[id2] = append(tg[id2], id1)
+	_, present = tg[id2]
+	if present {
+		if !slices.Contains(tg[id2], id1) {
+			tg[id2] = append(tg[id2], id1)
+		}
+	} else {
+		tg[id2] = []int{id1}
 	}
+
 	routeStepIntrfcs[intPair{i: id1, j: id2}] = intPair{i: intrfc1, j: intrfc2}
 
 	id2hash[id1] = TopoDevByID[id1].DevHashID()
 	id2hash[id2] = TopoDevByID[id2].DevHashID()
+}
+
+
+// description of a neighbor of a new node:
+//   its id
+//   the id of the interface to use to connect, if any (0 means none)
+//   whether the connection from the new node is to be a cabled one
+//   whether the connection to the neighbor node is to be a cabled one
+type nbrNode struct {
+	nbrID int
+	intrfcID int
+	nodeCableIntrfc bool
+	nbrCableIntrfc bool
+}
+
+// AddNewConnection creates a connection between the node and a neighbor.
+// give the IDs of both nodes and the ID of the network they
+// share, and an interface type in case interfaces are not found that
+// will make the connection
+func AddNewConnection(homeDevID, nbrDevID, netID int, intrfcMode IntrfcType) {
+	homeDev := TopoDevByID[ homeDevID ]
+	nbrDev  := TopoDevByID[ nbrDevID ]
+
+	var homeIntrfc *intrfcStruct
+	var nbrIntrfc *intrfcStruct	
+
+	net := NetworkByID[ netID ]
+
+	// usually will need one or both of these
+	homeIntrfcName := "intrfc@"+TopoDevByID[homeDevID].DevName()+"-"+TopoDevByID[nbrDevID].DevName()
+	homeIntrfcDesc := IntrfcDesc{Name: homeIntrfcName,
+		Groups: []string{},
+		DevType: DevCodeToStr(homeDev.DevType()),
+		MediaType: StrFromNetworkMedia(net.NetMedia),
+		Device: homeDev.DevName(),		 
+		Cable : "",
+		Carry : []string{},
+		Wireless : []string{},
+		Mode : "",
+		Faces: NetworkByID[ netID ].Name,
+	}
+
+	nbrIntrfcName := "intrfc@"+TopoDevByID[nbrDevID].DevName()+"-"+TopoDevByID[homeDevID].DevName()
+	nbrIntrfcDesc := IntrfcDesc{ Name:nbrIntrfcName,
+		Groups: []string{},
+		DevType: DevCodeToStr(nbrDev.DevType()),
+		MediaType: StrFromNetworkMedia(net.NetMedia),
+		Device: nbrDev.DevName(),		 
+		Cable : "",
+		Carry : []string{},
+		Wireless : []string{},
+		Mode : "",
+		Faces: NetworkByID[ netID ].Name,
+	}
+
+	if intrfcMode == CableMode {	
+		homeIntrfc = createIntrfcStruct(&homeIntrfcDesc)
+		nbrIntrfc = createIntrfcStruct(&nbrIntrfcDesc)
+		homeIntrfc.Cable = nbrIntrfc
+		nbrIntrfc.Cable = homeIntrfc
+
+		homeIntrfc.Mode = CableMode
+		nbrIntrfc.Mode = CableMode
+
+		homeDev.DevAddIntrfc(homeIntrfc)
+		nbrDev.DevAddIntrfc(nbrIntrfc)
+
+	} else {
+		// look for existing interfaces that can be used
+		if intrfcMode == CarryMode {
+			for _, intrfc := range homeDev.DevIntrfcs() {
+				if intrfc.Faces.Number == netID && intrfc.Mode == CarryMode {
+					homeIntrfc = intrfc
+					break
+				}
+			}
+
+			for _, intrfc := range nbrDev.DevIntrfcs() {
+				if intrfc.Faces.Number == netID && intrfc.Mode == CarryMode {
+					nbrIntrfc = intrfc
+					break
+				}
+			}
+		}
+
+		if intrfcMode == WirelessMode {
+			for _, intrfc := range homeDev.DevIntrfcs() {
+				if intrfc.Faces.Number == netID {
+					if intrfc.Cable == nil && intrfc.Mode == WirelessMode {
+						homeIntrfc = intrfc
+						break
+					}
+				}
+			}
+
+			for _, intrfc := range nbrDev.DevIntrfcs() {
+				if intrfc.Faces.Number == netID {
+					if intrfc.Cable == nil && intrfc.Mode == WirelessMode {
+						nbrIntrfc = intrfc
+						break
+					}
+				}
+			}
+		}
+
+		// if we haven't found ones that work, make them
+		if homeIntrfc == nil {
+			homeIntrfc = createIntrfcStruct(&homeIntrfcDesc)
+			homeDev.DevAddIntrfc(homeIntrfc)
+			addDirectedIntrfcs(homeDev.DevID(), homeIntrfc)
+		}
+
+		if nbrIntrfc == nil {
+			nbrIntrfc = createIntrfcStruct(&nbrIntrfcDesc)
+			nbrDev.DevAddIntrfc(nbrIntrfc)
+			addDirectedIntrfcs(nbrDev.DevID(), nbrIntrfc)
+		}
+	}
+
+	// make connections	
+	if intrfcMode == CarryMode {
+		homeIntrfc.Carry = append(homeIntrfc.Carry, nbrIntrfc)
+		nbrIntrfc.Carry  = append(nbrIntrfc.Carry, homeIntrfc)
+	}
+
+	if intrfcMode == WirelessMode {
+		homeIntrfc.Wireless = append(homeIntrfc.Wireless, nbrIntrfc)
+		nbrIntrfc.Wireless = append(nbrIntrfc.Wireless, homeIntrfc)
+	}
+
+	// add the edge to topoGraph 
+	_, present := topoGraph[homeDevID]
+	if !present {
+		topoGraph[homeDevID] = make([]int,0)
+	}
+	topoGraph[homeDevID] = append(topoGraph[homeDevID], nbrDevID)
+
+
+	_, present = topoGraph[nbrDevID]
+	if !present {
+		topoGraph[nbrDevID] = make([]int,0)
+	}
+	topoGraph[nbrDevID]  = append(topoGraph[nbrDevID], homeDevID)
+
+	connectIntrfcs(directedTopoGraph, homeIntrfc.Number, nbrIntrfc.Number)
+	connectIntrfcs(directedTopoGraph, nbrIntrfc.Number, homeIntrfc.Number)
+}
+
+// RmConnection removes a connection between the devices listed through the network listed
+func RmConnection(dev1ID, dev2ID, netID int) bool {
+	dev1 := TopoDevByID[dev1ID]
+	dev2 := TopoDevByID[dev2ID]
+
+	var dev1Intrfc *intrfcStruct
+	var dev2Intrfc *intrfcStruct
+
+	// find an interface on dev1 that faces the named network
+	for _, intrfc := range dev1.DevIntrfcs() {
+		if intrfc.Faces.Number == netID {
+			dev1Intrfc = intrfc
+			break
+		}
+	}
+
+	// find an interface on dev2 that faces the named network
+	for _, intrfc := range dev2.DevIntrfcs() {
+		if intrfc.Faces.Number == netID {
+			dev2Intrfc = intrfc
+			break
+		}
+	}
+
+	// if either dev1Intrfc or dev2Intrfc are empty we can't do any removal
+	if dev1Intrfc == nil || dev2Intrfc == nil {
+		fmt.Printf("no connection found between %s and %s to remove\n", dev1.DevName(), dev2.DevName())
+		return false
+	}
+
+	// call the routine that removes connections based on knowledge of interfaces
+	removed := rmEdgeIntrfcs(dev1Intrfc, dev2Intrfc, dev1Intrfc.Mode)
+	if !removed {
+		fmt.Printf("no connection found between %s and %s to remove\n", dev1.DevName(), dev2.DevName())
+		return false
+	}
+	return true
+}
+
+func rmEdgeIntrfcs(homeIntrfc, nbrIntrfc *intrfcStruct, iType IntrfcType) bool {
+	success := rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc, iType)
+	if !success {
+		return false
+	}
+	return rmEdgeIntrfcHome(nbrIntrfc, homeIntrfc, iType)
+}
+
+// rmConnection removes links and nodes associated with the directed graph
+// by removing the connection between the two input interfaces, the 'home' one
+// and the 'nbr' one.
+func rmConnection(itype IntrfcType, homeIntrfc, nbrIntrfc *intrfcStruct) bool {
+	homeDev    := homeIntrfc.Device
+	homeDevID  := homeDev.DevID()
+
+	nbrIntrfcID := nbrIntrfc.Number
+
+	netID := homeIntrfc.Faces.Number
+	if netID != nbrIntrfc.Faces.Number {
+		panic("conflicting interfaces involved in rmConnection")
+	}
+
+	// disconnect interfaces between devices
+	success := disconnectIntrfcs(directedTopoGraph, homeIntrfc, nbrIntrfc)
+	if !success {
+		return false
+	}
+
+	// if the interface is a Cable one it is dedicated to the connection and so will be removed.
+	// Carry and Wireless interfaces may be removed if deleting the connection eliminates their reason
+	// for being present	
+	rmHomeIntrfc  := (itype == CableMode)
+
+	// if a Carry or Wireless connection, look to remove peer from Carry or Wireless list
+	if itype == CarryMode || itype == WirelessMode {
+
+		// will change 'found' to true when the home interface of interest is found on the device
+		found := false
+
+		// look at the home device's interfaces for nbrIntrfc
+		for _, intrfc := range homeDev.DevIntrfcs() {
+
+			// previous pass picked up the interface of interest
+			if found {
+				break
+			}
+
+			// the interface of interest must face network with ID netID
+			if intrfc.Faces.Number != netID {
+				continue
+			}
+
+			if itype == CarryMode {
+				for idx, peer := range intrfc.Carry {
+					if peer.Number == nbrIntrfcID {
+						// remove the element at position idx
+						intrfc.Carry = append(intrfc.Carry[:idx], intrfc.Carry[idx+1:]...)
+
+						// if we've left the Carry slice empty we take the interface away
+						rmHomeIntrfc = (len(intrfc.Carry) == 0)
+						found = true
+						break
+					}
+				}
+
+			} else if itype == WirelessMode {
+				for idx, peer := range intrfc.Wireless {
+					if peer.Number == nbrIntrfcID {
+						// remove the element at position idx
+						intrfc.Wireless = append(intrfc.Wireless[:idx], intrfc.Wireless[idx+1:]...)
+
+						// if we've left the Wireless slice empty we take the interface away
+						rmHomeIntrfc = (len(intrfc.Wireless) == 0)
+						found = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// rmHomeIntrfc will tell us whether we need to remove the interface from the device, 
+	// and the directed interfaces from the directed graph
+
+	// when we are to remove the home interface	
+	if rmHomeIntrfc {
+		// remove home interface from the device
+		success := homeDev.DevRmIntrfc( homeIntrfc )
+		if !success {
+			return false
+		}	
+		// get the directed node associated with homeDev node on the source side
+		directedIDs := devIDToDirectedID[ homeDevID ]
+		egressDevID := directedIDs[0]
+
+		egressIntrfcID  := egressIntrfcIDByIntrfcID[ homeIntrfc.Number ]
+		ingressIntrfcID  := ingressIntrfcIDByIntrfcID[ homeIntrfc.Number ]
+
+		// remove the directed interface nodes assocated with the removed interface
+		// removing the nodes removes the lists of edges maintained by directedTopoGraph
+		delete(directedTopoGraph, ingressIntrfcID)
+		delete(directedTopoGraph, egressIntrfcID)
+
+		// the nbr side ingress interface node points to the egressIntrfc.  Delete that edge
+		nbrIngressID := ingressIntrfcIDByIntrfcID[ nbrIntrfc.Number ]
+		idx := slices.Index(directedTopoGraph[ nbrIngressID ], egressIntrfcID)
+		if idx > - 1 {
+			directedTopoGraph[ nbrIngressID ] = append(directedTopoGraph[ nbrIngressID ][:idx],
+				directedTopoGraph[ nbrIngressID ][idx+1:]...)
+		}
+
+		// the directed egress node points to egressIntrfcID, so get rid of that
+		idx = slices.Index(directedTopoGraph[ egressDevID ], egressIntrfcID)
+		if idx > -1 {
+			directedTopoGraph[ egressDevID ] = append(directedTopoGraph[ egressDevID ][:idx], 
+				directedTopoGraph[ egressDevID ][idx+1:]...)
+		}
+	}
+	return true
+}
+
+func addDirectedIntrfcs(devID int, intrfc *intrfcStruct) {
+
+	// get the source and destination directed nodes associated with this devNodeID
+	directedIDs := devIDToDirectedID[ devID ]
+	egressDevID := directedIDs[0]
+	ingressDevID := directedIDs[1]
+
+	ingressIntrfcID := newNodeID()
+
+	// have the interface node hold the directed ID of the destination.
+	// j coordinate is 2 to indicate an ingress interface node
+	ingressIntrfc := intPair{i:ingressDevID, j:2}
+
+	directedNodeType[ ingressIntrfcID ] = fmt.Sprintf("device %s ingress intrfc", TopoDevByID[devID].DevName())
+
+	directedNodes[ ingressIntrfcID ]  = ingressIntrfc
+
+	directedTopoGraph[ ingressIntrfcID ] = []int{ingressDevID}  // intrfc points to destination endpoint node
+
+	egressIntrfcID := newNodeID()
+	egressIntrfc := intPair{i:egressDevID, j:3}
+
+	directedNodeType[ egressIntrfcID ] = fmt.Sprintf("device %s egress intrfc", TopoDevByID[devID].DevName())
+	directedNodes[ egressIntrfcID ]  = egressIntrfc
+
+	directedTopoGraph[ egressDevID ] = append(directedTopoGraph[ egressDevID ], egressIntrfcID)
+
+	ingressIntrfcIDByIntrfcID[ intrfc.Number ] = ingressIntrfcID 
+	egressIntrfcIDByIntrfcID[ intrfc.Number ]  = egressIntrfcID 
 }
 
 // createTopoReferences reads from the input TopoCfg file to create references
@@ -934,14 +1356,12 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 
 	topoGraph = make(map[int][]int)
     directedTopoGraph = make(map[int][]int)
-    directedNodes = make([]intPair,0)
+    directedNodes = make(map[int]intPair)
     directedNodeType = make(map[int]string)
     devIDToDirectedID = make(map[int][]int)
     directedIDToDevID = make(map[int]int)
-    ingressIntrfcIDToDirectedID = make(map[int]int)
-    egressIntrfcIDToDirectedID = make(map[int]int)
-
-    directedNodeIntrfcs = make(map[int][]int)
+    ingressIntrfcIDByIntrfcID = make(map[int]int)
+    egressIntrfcIDByIntrfcID = make(map[int]int)
 
 	// fetch the router	descriptions
 	for _, rtr := range topoCfg.Routers {
@@ -1189,77 +1609,51 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
     }
     sort.Ints(sortedIDs)
 
+	// initialize the starting point for new nodes
+	// to be one larger than the maximum ID seen among devices	
+	initNewNodeID( sortedIDs[len(sortedIDs)-1] + 1 )
+
 	for didx := 0; didx < len(sortedIDs); didx += 1 {
 		devID := sortedIDs[didx]
         dev := TopoDevByID[devID]
 
         // create directed nodes
-        srcNode := intPair{i:devID, j:0}
+        egressNode := intPair{i:devID, j:0}
 
         // obtain ids and remember them as mapped to by devID
-        srcNodeID := len(directedNodes)
-        directedNodeType[srcNodeID] = fmt.Sprintf("device %s source", dev.DevName())
+        egressNodeID := newNodeID() 
+		
+        directedNodeType[egressNodeID] = fmt.Sprintf("device %s source", dev.DevName())
 
-        directedNodes = append(directedNodes, srcNode)
-        directedTopoGraph[srcNodeID] = make([]int,0)    // list of directed edges from this source to other nodes
+        directedNodes[egressNodeID] = egressNode
+        directedTopoGraph[egressNodeID] = make([]int,0)
 
-        dstNodeID := len(directedNodes)
-        dstNode   := intPair{i:devID, j:1}
-        directedNodeType[dstNodeID] = fmt.Sprintf("device %s destination", dev.DevName())
+        ingressNodeID := newNodeID()
 
-        directedNodes = append(directedNodes, dstNode)
-        directedTopoGraph[dstNodeID] = make([]int,0)
-        devIDToDirectedID[devID] = []int{srcNodeID, dstNodeID}
+        ingressNode   := intPair{i:devID, j:1}
+        directedNodeType[ingressNodeID] = fmt.Sprintf("device %s destination", dev.DevName())
 
-        directedIDToDevID[srcNodeID] = devID
-        directedIDToDevID[dstNodeID] = devID
+        directedNodes[ingressNodeID] = ingressNode
+        directedTopoGraph[ingressNodeID] = make([]int,0)
+
+        devIDToDirectedID[devID] = []int{egressNodeID, ingressNodeID}
+
+        directedIDToDevID[egressNodeID] = devID
+        directedIDToDevID[ingressNodeID] = devID
 
         // if the device is not an endpoint put an edge from the destination node to the source node
         if dev.DevType() != EndptCode {
-            directedTopoGraph[dstNodeID] = []int{srcNodeID}
+            directedTopoGraph[ingressNodeID] = []int{egressNodeID}
         } 
 
         // find the interfaces on devID, create a node for each 
         for _,intrfc := range dev.DevIntrfcs() {
-
-            ingressIntrfcNodeID := len(directedNodes)
-            // have the interface node hold the directed ID of the destination.
-            // j coordinate is 2 to indicate an ingress interface node
-            ingressIntrfcNode := intPair{i:dstNodeID, j:2}
-            directedNodeType[ingressIntrfcNodeID] = fmt.Sprintf("device %s ingress intrfc", dev.DevName())
-
-            directedNodes = append(directedNodes, ingressIntrfcNode)
-            directedTopoGraph[ingressIntrfcNodeID] = []int{dstNodeID}  // intrfcNode points to destination endpoint node
-
-            _, present := directedNodeIntrfcs[dstNodeID]
-            if !present {
-                directedNodeIntrfcs[dstNodeID] = make([]int,0)
-            }
-            directedNodeIntrfcs[dstNodeID] = append(directedNodeIntrfcs[dstNodeID], ingressIntrfcNodeID) 
-    
-            egressIntrfcNodeID := len(directedNodes)
-            // have the interface node hold the directed ID of the destination.
-            // j coordinate is 3 to indicate an ingress interface node
-            egressIntrfcNode := intPair{i:srcNodeID, j:3}
-            directedNodeType[egressIntrfcNodeID] = fmt.Sprintf("device %s egress intrfc", dev.DevName())
-
-            directedNodes = append(directedNodes, egressIntrfcNode)
-
-            _, present = directedNodeIntrfcs[srcNodeID]
-            if !present {
-                directedNodeIntrfcs[srcNodeID] = make([]int,0)
-            }
-            directedNodeIntrfcs[srcNodeID] = append(directedNodeIntrfcs[srcNodeID], egressIntrfcNodeID) 
-    
-            directedTopoGraph[srcNodeID] = append(directedTopoGraph[srcNodeID], egressIntrfcNodeID)
-
-            directedIDToDevID[ingressIntrfcNodeID] = intrfc.Number
-            directedIDToDevID[egressIntrfcNodeID] = intrfc.Number
-
-            ingressIntrfcIDToDirectedID[intrfc.Number] = ingressIntrfcNodeID 
-            egressIntrfcIDToDirectedID[intrfc.Number]  = egressIntrfcNodeID 
-        }
-    }
+			// create and add the ingress and egress directed intrfc nodes related to intrfc
+			// all the on-dev linkage needed is done, need later to connected directed nodes 
+			// representing interfaces on different devices
+			addDirectedIntrfcs(dev.DevID(), intrfc)
+		}
+	}
 
 	// put all the connections recorded in the Cabled and Wireless fields into the topoGraph
     for didx := 0; didx < len(sortedIDs); didx += 1 {
@@ -1269,33 +1663,101 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 		for _, intrfc := range dev.DevIntrfcs() {
 			connected := false
 			if intrfc.Cable != nil && compatibleIntrfcs(intrfc, intrfc.Cable) {
-				peerID := intrfc.Cable.Device.DevID()
-				connectIDs(topoGraph, devID, peerID, intrfc.Number, intrfc.Cable.Number)
-                connectDirectedIDs(directedTopoGraph, intrfc.Number, intrfc.Cable.Number)
+				nbrID := intrfc.Cable.Device.DevID()
+				connectIDs(topoGraph, devID, nbrID, intrfc.Number, intrfc.Cable.Number)
+                connectIntrfcs(directedTopoGraph, intrfc.Number, intrfc.Cable.Number)
 				connected = true
 			}
 
-			if !connected && len(intrfc.Carry) > 0 {
+			if !connected && intrfc.Mode == CarryMode {
 				for _, cintrfc := range intrfc.Carry {
 					if compatibleIntrfcs(intrfc, cintrfc) {
-						peerID := cintrfc.Device.DevID()
-						connectIDs(topoGraph, devID, peerID, intrfc.Number, cintrfc.Number)
-                        connectDirectedIDs(directedTopoGraph, intrfc.Number, cintrfc.Number)
+						nbrID := cintrfc.Device.DevID()
+						connectIDs(topoGraph, devID, nbrID, intrfc.Number, cintrfc.Number)
+                        connectIntrfcs(directedTopoGraph, intrfc.Number, cintrfc.Number)
 						connected = true
 					}
 				}
 			}
 
-			if !connected && len(intrfc.Wireless) > 0 {
+
+			if !connected && intrfc.Mode == WirelessMode {
 				for _, conn := range intrfc.Wireless {
-					peerID := conn.Device.DevID()
-					connectIDs(topoGraph, devID, peerID, intrfc.Number, conn.Number)
-                    connectDirectedIDs(directedTopoGraph, intrfc.Number, conn.Number)
+					nbrID := conn.Device.DevID()
+					connectIDs(topoGraph, devID, nbrID, intrfc.Number, conn.Number)
+                    connectIntrfcs(directedTopoGraph, intrfc.Number, conn.Number)
 				}
 			}
 		}
 	 }
 }
+
+// add an edge between the node and a neighbor.
+// give the IDs of both nodes and the ID of the network they
+// share, and an interface type in case interfaces are not found that
+// will make the connection
+func rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc *intrfcStruct, itype IntrfcType) bool {
+	homeDev := homeIntrfc.Device
+	nbrDev  := nbrIntrfc.Device
+	homeID  := homeDev.DevID()
+	nbrID   := nbrDev.DevID()
+
+	// remove edge from TopoGraph
+	idx := slices.Index(topoGraph[homeID], nbrID)
+	if idx > -1  {
+		topoGraph[homeID] = append(topoGraph[homeID][:idx], topoGraph[homeID][idx+1:]...)
+	} else {
+		return false
+	}
+
+	var found bool
+	var success bool
+
+	for _, intrfc := range homeDev.DevIntrfcs() {
+		switch itype {
+			case CableMode:
+				if (intrfc.Cable != nil) && (intrfc.Cable.Device).DevID() == nbrID {
+					// found it
+					success = rmConnection(CableMode, intrfc, intrfc.Cable)
+					if success {
+						return false
+					}
+					found = true
+					break
+				}
+
+			case CarryMode:
+				for _, nbrIntrfc := range intrfc.Carry {
+					if nbrIntrfc.Device.DevID() == nbrID {
+						success = rmConnection(CarryMode, intrfc, nbrIntrfc)
+						if success {
+							return false
+						}
+						found = true
+						break
+					}
+				}
+
+			case WirelessMode:
+				for _, nbrIntrfc := range intrfc.Wireless {
+					if nbrIntrfc.Device.DevID() == nbrID {
+						success = rmConnection(WirelessMode, intrfc, nbrIntrfc)
+						if !success {
+							return false
+						}
+						found = true
+						break
+					}
+				}	
+		}
+
+		if found {
+			break
+		}
+	}
+	return true
+}
+
 
 func createBgfStruct(fd *FlowDesc) *Flow {
 	bfg := CreateFlow(fd.Name, fd.SrcDev, fd.DstDev, fd.ReqRate, fd.FrameSize, fd.Mode, 0, fd.Groups)
@@ -1373,4 +1835,5 @@ func InitializeBckgrnd(evtMgr *evtm.EventManager) {
 		InitializeBckgrndEndpt(evtMgr, endptDev)
 	}
 }
+
 

@@ -608,7 +608,6 @@ func NetScaleToStr(ntype NetworkScale) string {
 
 // NetworkMedia is the base type for an enumerated type of comm network media
 type NetworkMedia int
-
 const (
 	Wired NetworkMedia = iota
 	Wireless
@@ -626,6 +625,18 @@ func NetMediaFromStr(media string) NetworkMedia {
 		return UnknownMedia
 	}
 }
+
+func StrFromNetworkMedia(nm NetworkMedia) string {
+	switch nm {
+		case Wired:
+			return "Wired"
+		case Wireless:
+			return "Wireless"
+		default:
+			return "Unknown"
+	}
+}
+
 
 // every new network connection is given a unique connectID upon arrival
 var connections int
@@ -645,6 +656,8 @@ type TopoDev interface {
 	DevType() DevCode             // every device is one of the devCode types
 	DevModel() string             // model (or CPU) of device
 	DevIntrfcs() []*intrfcStruct  // we can get from devices a list of the interfaces they endpt, if any
+	DevAddIntrfc(*intrfcStruct)   // add a new interface to this device
+    DevRmIntrfc(*intrfcStruct) bool  // remove the identified interface from the device
 	DevDelay(*NetworkMsg, float64, TransitType) float64 
 	DevState() any                // every device as a structure of state that can be accessed
 	DevRng() *rngstream.RngStream // every device has its own RNG stream
@@ -664,6 +677,29 @@ type paramObj interface {
 	LogNetEvent(vrtime.Time, *NetworkMsg, string)
 }
 
+type IntrfcType int
+const ( CableMode IntrfcType = iota
+		CarryMode 
+		WirelessMode
+		DirectedMode
+		Unspecified
+)
+
+func StrToIntrfcType(itype_str string) IntrfcType {
+	switch itype_str {
+		case "cable", "Cable":
+			return CableMode
+		case "carry", "Carry":
+			return CarryMode
+		case "wireless", "Wireless":
+			return WirelessMode
+		case "directed", "Directed":
+			return DirectedMode
+		default:
+			return Unspecified
+	}
+}
+
 // The intrfcStruct holds information about a network interface embedded in a device
 type intrfcStruct struct {
 	Name      string          // unique name, probably generated automatically
@@ -672,6 +708,7 @@ type intrfcStruct struct {
 	Number    int             // unique integer id, probably generated automatically
 	HashID    uint32          // unique identifier based on hashing name, device, network faced
 	DevType   DevCode         // device code of the device holding the interface
+	Mode      IntrfcType     // whether interface has cable, or just connects or just connects 
 	Media     NetworkMedia    // media of the network the interface interacts with
 	Device    TopoDev         // pointer to the device holding the interface
 	PrmDev    paramObj        // pointer to the device holding the interface as a paramObj
@@ -780,7 +817,6 @@ func createIntrfcStruct(intrfc *IntrfcDesc) *intrfcStruct {
 
 	is.Wireless = make([]*intrfcStruct, 0)
 	is.Carry = make([]*intrfcStruct, 0)
-
 	is.State = createIntrfcState(is)
 	return is
 }
@@ -944,6 +980,7 @@ func linkIntrfcStruct(intrfcDesc *IntrfcDesc) {
 			panic(fmt.Errorf("intrfc cable connection goof"))
 		}
 		is.Cable = IntrfcByName[intrfcDesc.Cable]
+		is.Mode  = CableMode
 	}
 
 	// in IntrfcDesc the 'Cable' field is a string, holding the name of the target interface
@@ -954,12 +991,20 @@ func linkIntrfcStruct(intrfcDesc *IntrfcDesc) {
 				panic(fmt.Errorf("intrfc cable connection goof"))
 			}
 			is.Carry = append(is.Carry, IntrfcByName[cintrfcName])
+			is.Mode = StrToIntrfcType(intrfcDesc.Mode)
+			if is.Mode == Unspecified {
+				is.Mode = CarryMode
+			}
 		}
 	}
 
 	if len(intrfcDesc.Wireless) > 0 {
 		for _, IntrfcName := range intrfcDesc.Wireless {
 			is.Wireless = append(is.Wireless, IntrfcByName[IntrfcName])
+			is.Mode = StrToIntrfcType(intrfcDesc.Mode)
+			if is.Mode == Unspecified {
+				is.Mode = WirelessMode
+			}
 		}
 	}
 
@@ -1549,6 +1594,28 @@ func (endpt *endptDev) DevIntrfcs() []*intrfcStruct {
 	return endpt.EndptIntrfcs
 }
 
+// DevAddIntrfc adds a new interface to the endpoint, as part of the TopoDev interface
+func (endpt *endptDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
+	// make sure interface is not already attached
+	for _, intrfc := range endpt.EndptIntrfcs {
+		if intrfc == newIntrfc {
+			return
+		}
+	}	
+	endpt.EndptIntrfcs = append(endpt.EndptIntrfcs, newIntrfc)
+}
+
+// DevRmIntrfc removes the identified interface from the endpoint, as part of the TopoDev interface
+func (endpt *endptDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
+	for idx, intrfc := range endpt.EndptIntrfcs {
+		if intrfc == rmIntrfc {
+			endpt.EndptIntrfcs = append(endpt.EndptIntrfcs[:idx], endpt.EndptIntrfcs[idx+1:]...)
+			return true		
+		}
+	}	
+	return false	
+}
+
 // DevState returns the endpt's state struct, as part of the TopoDev interface
 func (endpt *endptDev) DevState() any {
 	return endpt.EndptState
@@ -1775,6 +1842,28 @@ func (swtch *switchDev) DevIntrfcs() []*intrfcStruct {
 	return swtch.SwitchIntrfcs
 }
 
+// DevAddIntrfc adds a new interface to the switch, as part of the TopoDev interface
+func (swtch *switchDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
+	// make sure interface is not already attached
+	for _, intrfc := range swtch.SwitchIntrfcs {
+		if intrfc == newIntrfc {
+			return
+		}
+	}	
+	swtch.SwitchIntrfcs = append(swtch.SwitchIntrfcs, newIntrfc)
+}
+
+// DevRmIntrfc removes the identified interface from the switch, as part of the TopoDev interface
+func (swtch *switchDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
+	for idx, intrfc := range swtch.SwitchIntrfcs {
+		if intrfc == rmIntrfc {
+			swtch.SwitchIntrfcs = append(swtch.SwitchIntrfcs[:idx], swtch.SwitchIntrfcs[idx+1:]...)
+			return true		
+		}
+	}	
+	return false	
+}
+
 // DevState returns the switch's state struct, as part of the TopoDev interface
 func (swtch *switchDev) DevState() any {
 	return swtch.SwitchState
@@ -1785,7 +1874,8 @@ func (swtch *switchDev) DevRng() *rngstream.RngStream {
 	return swtch.SwitchState.Rngstrm
 }
 
-// DevAddActive adds a connection id to the list of active connections through the switch, as part of the TopoDev interface
+// DevAddActive adds a connection id to the list of active connections through the switch, 
+// as part of the TopoDev interface
 func (swtch *switchDev) DevAddActive(nme *NetworkMsg) {
 	swtch.SwitchState.Active[nme.ConnectID] = nme.Rate
 }
@@ -2028,6 +2118,28 @@ func (router *routerDev) DevModel() string {
 // DevIntrfcs returns the routers's list of interfaces, as part of the TopoDev interface
 func (router *routerDev) DevIntrfcs() []*intrfcStruct {
 	return router.RouterIntrfcs
+}
+
+// DevAddIntrfc adds a new interface to the router, as part of the TopoDev interface
+func (router *routerDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
+	// make sure interface is not already attached
+	for _, intrfc := range router.RouterIntrfcs {
+		if intrfc == newIntrfc {
+			return
+		}
+	}	
+	router.RouterIntrfcs = append(router.RouterIntrfcs, newIntrfc)
+}
+
+// DevRmIntrfc removes the identified interface from the router, as part of the TopoDev interface
+func (router *routerDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
+	for idx, intrfc := range router.RouterIntrfcs {
+		if intrfc == rmIntrfc {
+			router.RouterIntrfcs = append(router.RouterIntrfcs[:idx], router.RouterIntrfcs[idx+1:]...)
+			return true		
+		}
+	}	
+	return false	
 }
 
 // DevState returns the routers's state struct, as part of the TopoDev interface
@@ -2336,7 +2448,7 @@ func enterIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) a
 	intrfc.addTrace("enterIngressIntrfc", nm, nowInSecs)
 
 	AddIntrfcTrace(devTraceMgr, evtMgr.CurrentTime(), nm.ExecID, nm.MsgID,
-		intrfc.Number, "enterInress", intrfc.State.IngressIntrfcQ.Str())
+		intrfc.Number, "enterIngress", intrfc.State.IngressIntrfcQ.Str())
 
 	// note the addition of a network message to the ingress queue.
 	// This will cause any scheduling that is needed for passing to

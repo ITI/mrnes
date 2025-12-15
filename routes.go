@@ -174,7 +174,8 @@ func findRoute(srcID, dstID int, srcIntrfc, dstIntrfc bool) *[]intrfcsToDev {
     var directedSrcID int
 
     if dstIntrfc {
-        directedDstID, found = ingressIntrfcIDToDirectedID[dstID]
+		// remember that dstID is the identity of an interface in TopoGraph
+        directedDstID, found = ingressIntrfcIDByIntrfcID[dstID]
         if !found {
             panic(fmt.Errorf("interface ID %d not found to have a directed node representation", dstID))
         }
@@ -183,7 +184,8 @@ func findRoute(srcID, dstID int, srcIntrfc, dstIntrfc bool) *[]intrfcsToDev {
     }
 
     if srcIntrfc {
-        directedSrcID, found = egressIntrfcIDToDirectedID[srcID]
+		// remember that srcID is the identity of an interface in TopoGraph
+        directedSrcID, found = egressIntrfcIDByIntrfcID[srcID]
         if !found {
             panic(fmt.Errorf("interface ID %d not found to have a directed node representation", srcID))
         }
@@ -238,7 +240,8 @@ type Edge struct {
 }
 
 // there will be two graphs, each a mapping from node id to list of nodes it reaches
-type Graph [][]Edge
+//type Graph [][]Edge
+type Graph map[int][]Edge
 
 
 // Prioirty queue stuff
@@ -279,10 +282,12 @@ func (pq PriorityQueue) MinDist() int64 {
 func inf() int64 { return 1<<63 - 1 }
 
 // Reconstruct s -> meet using parentF, and meet -> t using parentB (on reverse search)
-func buildPath(parentF, parentB []int, s, t, meet int) []int {
+//func buildPath(parentF, parentB []int, s, t, meet int) []int {
+func buildPath(parentF, parentB map[int]int, s, t, meet int) []int {
 	// forward part: s ... meet
 	fwd := []int{}
 	for v := meet; v != -1; v = parentF[v] {
+		fwd = append(fwd, v)
 		fwd = append(fwd, v)
 		if v == s {
 			break
@@ -316,19 +321,29 @@ func buildPath(parentF, parentB []int, s, t, meet int) []int {
 // BiDijkstra computes data structures from which a least-cost path can be constructed
 // based on shortest path exploration forward from the source and shortest path exploration backwards
 // from the destination
-func BiDijkstra(gF, gR Graph, s, t int) (best int64, meet int, parentF, parentB []int) {
-	n := len(gF)
+func BiDijkstra(gF, gR Graph, s, t int) (best int64, meet int, parentF, parentB map[int]int) {
+	//n := len(gF)
 	best = inf()
 	meet = -1
 
+	/*
 	distF := make([]int64, n)
 	distB := make([]int64, n)
 	parentF = make([]int, n)
 	parentB = make([]int, n)
 	visF := make([]bool, n)
 	visB := make([]bool, n)
+	*/
 
-	for i := 0; i < n; i++ {
+	distF := make(map[int]int64)
+	distB := make(map[int]int64)
+	parentF = make(map[int]int)
+	parentB = make(map[int]int)
+	visF := make(map[int]bool)
+	visB := make(map[int]bool)
+
+	for i := range gF {
+	//for i := 0; i < n; i++ {
 		distF[i], distB[i] = inf(), inf()
 		parentF[i], parentB[i] = -1, -1
 	}
@@ -424,9 +439,10 @@ func BiDijkstra(gF, gR Graph, s, t int) (best int64, meet int, parentF, parentB 
 // buildconnGraph creates the forward and backward graph for the min-cost path calculation
 func buildconnGraph(edges map[int][]int) []Graph {
 	// forward graph
-	nodes := len(edges)
-	gF    := make(Graph, nodes)
-	gR    := make(Graph, nodes)
+	// gF    := make(Graph, nodes)
+	// gR    := make(Graph, nodes)
+	gF    := make(map[int][]Edge)
+	gR    := make(map[int][]Edge)
 
 	nodeList := make([]int, 0)
 	for nodeID := range edges {
@@ -434,7 +450,7 @@ func buildconnGraph(edges map[int][]int) []Graph {
 	}
 	sort.Ints(nodeList)
 
-	for nodeID := range nodeList {
+	for _, nodeID := range nodeList {
 		gF[nodeID] = make([]Edge,0)
 		gR[nodeID] = make([]Edge,0)
 	}

@@ -212,6 +212,8 @@ type IntrfcDesc struct {
 	// list of names of interface (on a different device) to which this interface is connected through wireless
 	Wireless []string `json:"wireless" yaml:"wireless"`
 
+	Mode string `json:"mode" yaml:"mode"`
+
 	// name of the network the interface connects to. There is a tacit assumption then that interface reaches routers on the network
 	Faces string `json:"faces" yaml:"faces"`
 }
@@ -229,6 +231,8 @@ type IntrfcFrame struct {
 
 	// whether media used by interface is 'wired' or 'wireless' .... could put other kinds here, e.g., short-wave, satellite
 	MediaType string
+
+	Mode string   "cable, carry, wireless, directed"
 
 	// name of endpt, switch, or router on which this interface is resident
 	Device string
@@ -355,6 +359,7 @@ func (ifcf *IntrfcFrame) Transform() IntrfcDesc {
 	intrfcDesc.Groups = ifcf.Groups
 	intrfcDesc.Carry = make([]string, 0)
 	intrfcDesc.Wireless = make([]string, 0)
+	intrfcDesc.Mode = ifcf.Mode
 
 	// a IntrfcDesc defines its Cable field to be a string, which
 	// we set here to be the name of the interface the IntrfcFrame version
