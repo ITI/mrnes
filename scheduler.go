@@ -172,7 +172,7 @@ func (ts *TaskScheduler) scheduleNxtTask(evtMgr *evtm.EventManager) bool {
 
 // add a background task to a scheduler, give length of burst
 func addBckgrnd(evtMgr *evtm.EventManager, context any, data any) any {
-	endpt := context.(*endptDev)
+	endpt := context.(*EndPtDev)
 	ts := endpt.EndptSched
 
 	if !ts.bckgrndOn {
@@ -201,7 +201,7 @@ func addBckgrnd(evtMgr *evtm.EventManager, context any, data any) any {
 
 // remove a background task
 func rmBckgrnd(evtMgr *evtm.EventManager, context any, data any) any {
-	endpt := context.(*endptDev)
+	endpt := context.(*EndPtDev)
 	ts := endpt.EndptSched
 
 	if !ts.bckgrndOn {

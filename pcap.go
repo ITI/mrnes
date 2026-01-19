@@ -374,7 +374,7 @@ func (fdp *FeedDesc) distPCAP(evtMgr *evtm.EventManager, bfr []byte, pcktSimTime
     srcExpected := false
     var intSrcIP string
     var srcIPStr string
-    var srcEndpt *endptDev
+    var srcEndpt *EndPtDev
     if srcPresent {
         intSrcIP = ActivePortal.IPToName.IntIPByExtIP[srcIP]
         srcIPStr = intSrcIP+":"+strconv.Itoa(srcPort)
@@ -391,7 +391,7 @@ func (fdp *FeedDesc) distPCAP(evtMgr *evtm.EventManager, bfr []byte, pcktSimTime
 	dstDevName, dstPresent := ActivePortal.IPToName.NameByExtIP[dstIP]
     var intDstIP string
     var dstIPStr string
-    var dstEndpt *endptDev
+    var dstEndpt *EndPtDev
     if dstPresent {
         intDstIP = ActivePortal.IPToName.IntIPByExtIP[dstIP]
         dstIPStr = intDstIP+":"+strconv.Itoa(dstPort)

@@ -9,60 +9,73 @@ import (
 	"math"
 	"path"
 	"sort"
+	"strings"
 	"strconv"
 	"slices"
 )
 
-// opTimeDesc holds data describing the time required to perform a device operation,
+
+// OpExecDesc holds data describing the time required to perform a device operation,
 // depending on the device's interface bandwidths and the length of the packet used
 // in the measurement
-type opTimeDesc struct {
+type OpExecDesc struct {
 	execTime, bndwdth float64
 	pcktLen           int
 }
 
-// FeedDesc holds attributes that describe a PCAP packet feed
-type FeedDesc struct {
-    Active   bool           // whether the declared feed is actively being used 
-    Dilation float64        // a factor that increases ( > 1.0) or decreases ( < 1.0 )time epoches
-    Name     string         // some identifier
-    SrcType  string         // in {file, unix-socket, net-socket}
-    SrcSpec  string         // depends on SrcType.  For file, is file path relative to inputDir.
-                            // For unix-socket, is absolute path of file used as socket.
-                            // net-socket, is port number (as string)
-    Start    float64        // The virtual time ascribed to the first packet in the feed to arrive.
-    Time     string         // Arrival time of the packet, in microseconds since Unix epoch
-    FirstPcktUnixTime int64   // time since Unix epoch in micro-seconds
-    SimRelease chan bool    // used when feed is socket to block simulation advance until 'next' pckt arrival time is known
-    FeedRelease chan bool   // used (in principle) to stop the feed
-    FileRdr  *filePCAPReader    // when the SrcType is file, a pointer to the corresponding filePCAPReader structure
-    SocketRdr *socketPCAPReader // when the SrcType is not file, a pointer to the corresponding socketPCAPReader structure
-}
-
-// CreateFeedDesc is a simple constructor making a FeedDesc based on an input FeedParams struct
-func CreateFeedDesc(fps *FeedParams) *FeedDesc {
-    fd := new(FeedDesc)
-    fd.Active   = (fps.Active==1)
-    fd.Dilation = fps.Dilation
-    fd.Name     = fps.Name
-    fd.SrcSpec  = fps.SrcSpec
-    fd.SrcType  = fps.SrcType
-    fd.Start    = fps.Start
-    fd.Time     = fps.Time
-    fd.SimRelease   = make(chan bool)
-    fd.FeedRelease = make(chan bool)
-    return fd
-}
-
-// devExecTimeTbl holds the execution time descriptions.
+// devOpExecTimeTbl holds the execution time descriptions for operations
+// on routers and switches.
 // Highest order index is the operation type (e.g., 'route', 'switch')
 // Next order index is the model of the device, which points to a list
 // of measurements that may vary in packet length and device interface bandwidth
-var devExecTimeTbl map[string]map[string][]opTimeDesc
+var devOpExecTimeTbl map[string]map[string][]OpExecDesc 
 
-type OpMethod func(TopoDev, string, *NetworkMsg) float64
-type FuncMethod func(TopoDev, string, *NetworkMsg, float64) float64
+// operations done at the interface have access to the interface
+// structure, the network message, the current simulation time, and the basis execution time.
+// Returns the integrated execution time
+type IntrfcOpMethod func(TopoDev, string, *NetworkMsg, float64, float64) float64 
 
+// operations done in the interior of the device have access to the
+// device description, the network message, the current simulation time, and the basis execution time.
+// Returns the integrated execution time
+type DevOpMethod func(TopoDev, *NetworkMsg, float64, float64) float64
+
+// index into function method maps
+type argDesc struct {
+	model string
+	op    string
+}
+
+// DevOpMethodMap holds pointers to functions that are called in the interior of a device,
+// e.g. in place of 'route' or 'switch'
+var DevOpMethodMap map[argDesc]DevOpMethod = make(map[argDesc]DevOpMethod)
+
+// IntrfcOpMethodMap holds pointers to functions that are called as messages pass through interfaces
+var IntrfcOpMethodMap map[argDesc]IntrfcOpMethod = make(map[argDesc]IntrfcOpMethod)
+
+// AddDevOpMethod is called to add a new DevOpMethod to the global DevOpMethodMap
+func AddDevOpMethod(model, op string, dom DevOpMethod) {
+	ad := argDesc{ model: model, op: op }
+	_, present := DevOpMethodMap[ad]
+	if present {
+		fmt.Printf("DevOp method for (%s, %s) already registered\n", model, op)
+		return
+	}
+	DevOpMethodMap[ad] = dom
+}
+
+// AddIntrfcOpMethod is called to add a new DevOpMethod to the global DevOpMethodMap
+func AddIntrfcOpMethod(model, op string, iom IntrfcOpMethod) {
+	ad := argDesc{ model: model, op: op }
+	_, present := IntrfcOpMethodMap[ad]
+	if present {
+		fmt.Printf("IntrfcOp method for (%s, %s) already registered\n", model, op)
+		return
+	}
+	IntrfcOpMethodMap[ad] = iom
+}
+
+// pointer to event manager shared through all files in mrnes package
 var expEvtMgr *evtm.EventManager
 
 // FeedDescList holds a list of descriptors of all the feeds
@@ -71,74 +84,6 @@ var FeedActive bool
 var InputDir string
 
 var id2hash map[int]uint32 = make(map[int]uint32)
-
-// set up an empty method to test against when looking to follow the link to the FuncMethod
-func emptyFuncMethod(topo TopoDev, arg string, msg *NetworkMsg, now float64) float64 {
-	return 0.0
-}
-
-// computeMethod is a default method to call to add delay to packets passing through
-// switches and routers
-func computeMethod(topo TopoDev, funcName string, msg *NetworkMsg, now float64) float64 {
-
-	// basic service delay
-    serviceTime :=  DelayThruDevice(topo.DevModel(), funcName, msg.MsgLen, false)
-    startService := now
-    var newEndService float64
-
-    if topo.DevType() == SwitchCode {
-        switchDev := topo.(*switchDev)
-
-		// look to see if a prior packet is still receiving service with the add-on delay
-        if now < switchDev.SwitchState.FuncEndService {
-
-			// so the service for this packet starts with the end of the service of the last
-			// packet in queue for the added service
-            startService = switchDev.SwitchState.FuncEndService
-        }
-
-        // figure delay due to waiting for background flows that arrive ahead of it
-        // mean number in system is rho + (0.5)*(rho^2/(1-rho)), which
-        // we multiply times the serviceTime
-        // look up the sum of flows into the device
-        var Lambda float64
-        for _, intrfc := range topo.DevIntrfcs() {
-            Lambda += intrfc.State.IngressLambda
-        }
-        rho := math.Min(Lambda*serviceTime,0.99)
-        meanInSys := rho + 0.5*(rho*rho/(1.0-rho))
-        newEndService = startService+serviceTime*(1.0 + meanInSys)
-        switchDev.SwitchState.FuncEndService = newEndService
-
-    } else {
-        routerDev := topo.(*routerDev)
-
-		// look to see if a prior packet is still receiving service with the add-on delay
-        if now < routerDev.RouterState.FuncEndService {
-			// so the service for this packet starts with the end of the service of the last
-			// packet in queue for the added service
-            startService = routerDev.RouterState.FuncEndService
-        }
-        var Lambda float64
-        for _, intrfc := range topo.DevIntrfcs() {
-            Lambda += intrfc.State.IngressLambda
-        }
-        rho := math.Min(Lambda*serviceTime,0.99)
-        meanInSys := rho + 0.5*(rho*rho/(1.0-rho))
-        newEndService = startService+serviceTime*(1.0 + meanInSys)
-
-        routerDev.RouterState.FuncEndService = newEndService
-    }
-	// return the delay until the extra service is completed
-    return newEndService-now 
-}
-
-// first index is type of device model.  Second index is function
-// code for which there is a function
-var devExecFuncList map[string][]string
-var devExecOpList map[string][]string
-var devExecFuncTbl map[string]FuncMethod = map[string]FuncMethod{"compute": computeMethod}
-var devExecOpTbl map[string]OpMethod = make(map[string]OpMethod)
 
 // QkNetSim is set from the command line, when selected uses 'quick' form of network simulation
 var QkNetSim bool = false
@@ -171,8 +116,8 @@ var DefaultSwitchOp = "switch"
 //
 //	The organization is
 //	 map[operation type] -> map[device model] -> list of execution times (including pcktlen and bndwdth)
-func buildDevExecTimeTbl(detl *DevExecList) map[string]map[string][]opTimeDesc {
-	det := make(map[string]map[string][]opTimeDesc)
+func buildDevExecTimeTbl(detl *DevExecList) map[string]map[string][]OpExecDesc {
+	det := make(map[string]map[string][]OpExecDesc)
 
 	// the device timings are organized in the desc structure as a map indexed by operation type
 	// (e.g., "switch", "route")
@@ -181,7 +126,7 @@ func buildDevExecTimeTbl(detl *DevExecList) map[string]map[string][]opTimeDesc {
 		// initialize the value for map[opType] if needed
 		_, present := det[opType]
 		if !present {
-			det[opType] = make(map[string][]opTimeDesc)
+			det[opType] = make(map[string][]OpExecDesc)
 		}
 
 		// loop over all the records in the desc list associated with the dev op, getting and including the
@@ -206,11 +151,11 @@ func buildDevExecTimeTbl(detl *DevExecList) map[string]map[string][]opTimeDesc {
 			}
 			_, present = det[opType][model]
 			if !present {
-				det[opType][model] = []opTimeDesc{}
+				det[opType][model] = []OpExecDesc{}
 			}
 
 			det[opType][model] = append(det[opType][model],
-				opTimeDesc{execTime: devExecDesc.ExecTime, pcktLen: devExecDesc.PcktLen, bndwdth: bndwdth})
+				OpExecDesc{execTime: devExecDesc.ExecTime, pcktLen: devExecDesc.PcktLen, bndwdth: bndwdth})
 		}
 
 		// make sure that list is sorted by packet length
@@ -222,26 +167,26 @@ func buildDevExecTimeTbl(detl *DevExecList) map[string]map[string][]opTimeDesc {
 	// add default's for "switch" and "route"
 	_, present := det["switch"]
 	if !present {
-		det["switch"] = make(map[string][]opTimeDesc)
+		det["switch"] = make(map[string][]OpExecDesc)
 	}
 	_, present = det["switch"]["default"]
 	if !present {
-		det["switch"]["default"] = []opTimeDesc{}
+		det["switch"]["default"] = []OpExecDesc{}
 	}
 	if len(det["switch"]["default"]) == 0 {
-		det["switch"]["default"] = append(det["switch"]["default"], opTimeDesc{execTime: 20e-6, pcktLen: 0, bndwdth: defaultIntrfcBndwdth})
+		det["switch"]["default"] = append(det["switch"]["default"], OpExecDesc{execTime: 20e-6, pcktLen: 0, bndwdth: defaultIntrfcBndwdth})
 	}
 
 	_, present = det["route"]
 	if !present {
-		det["route"] = make(map[string][]opTimeDesc)
+		det["route"] = make(map[string][]OpExecDesc)
 	}
 	_, present = det["route"]["default"]
 	if !present {
-		det["route"]["default"] = []opTimeDesc{}
+		det["route"]["default"] = []OpExecDesc{}
 	}
 	if len(det["route"]["default"]) == 0 {
-		det["route"]["default"] = append(det["route"]["default"], opTimeDesc{execTime: 100e-6, pcktLen: 0, bndwdth: defaultIntrfcBndwdth})
+		det["route"]["default"] = append(det["route"]["default"], OpExecDesc{execTime: 100e-6, pcktLen: 0, bndwdth: defaultIntrfcBndwdth})
 	}
 
 	return det
@@ -289,8 +234,16 @@ func LoadTopo(topoFile string, idCounter int, traceMgr *TraceManager) error {
 	return nil
 }
 
-// LoadDevExec reads in the device-oriented function timings, puts
-// them in a global table devExecTimeTbl
+var fixedCosts map[argDesc]bool = make(map[argDesc]bool)
+
+// LoadDevExec reads in the device-oriented function timings into
+// devOpExecTimeTbl.
+
+// are put into global table devOpExecTimeTbl.  Others will
+// have non-empty 'DevOp' entries and these go into devOpTimeTbl
+//  In both cases if attribute 'Fixed' is true flag is set in the
+// fixedCosts map (indexed by an 'argDesc' struct that captures
+// the model and func/op identifier
 func LoadDevExec(devExecFile string) error {
 	empty := make([]byte, 0)
 	ext := path.Ext(devExecFile)
@@ -299,30 +252,24 @@ func LoadDevExec(devExecFile string) error {
 	if err != nil {
 		return err
 	}
-	devExecTimeTbl = buildDevExecTimeTbl(del)
-
-    // gather references to device functions
-    devExecFuncList = make(map[string][]string)
-    devExecOpList = make(map[string][]string)
+	devOpExecTimeTbl = buildDevExecTimeTbl(del)
 
 	for _, mapList := range del.Times {
         for _, entry := range mapList {
             // skip the operation descriptions, leaving the devfunc
+			fixed := (entry.Fixed == 1)
             devmodel := entry.Model
             if len(entry.DevFunc) > 0 {
                 devfunc := entry.DevFunc
-                _, present := devExecFuncList[devmodel]
-                if !present {
-                    devExecFuncList[devmodel] = []string{}
-                }
-                devExecFuncList[devmodel] = append(devExecFuncList[devmodel], devfunc)
+				if fixed { 
+					ad := argDesc{model: devmodel, op: devfunc}
+					fixedCosts[ad] = true
+				}
             } else { 
-                devop := entry.DevOp
-                _, present := devExecOpList[devmodel]
-                if !present {
-                    devExecOpList[devmodel] = []string{}
-                }
-                devExecOpList[devmodel] = append(devExecOpList[devmodel], devop)
+				if fixed { 
+					ad := argDesc{model: devmodel, op: entry.DevOp }
+					fixedCosts[ad] = true
+				}
             }
         }
     }         
@@ -396,7 +343,6 @@ func BuildExperimentNet(evtMgr *evtm.EventManager, dictFiles map[string]string,
 	topoFile := dictFiles["topo"]
 	devExecFile := dictFiles["devExec"]
 	baseFile := dictFiles["exp"]
-	ipFile   := dictFiles["ipmap"]
 
 	InitFlowList()
 
@@ -405,6 +351,22 @@ func BuildExperimentNet(evtMgr *evtm.EventManager, dictFiles map[string]string,
 	err1 := LoadDevExec(devExecFile)
 	err2 := LoadTopo(topoFile, idCounter, traceMgr)
 	err3 := LoadStateParams(baseFile)
+	var err4, err5 error 
+	empty := make([]byte, 0)
+	
+	ipFile, present_ip := dictFiles["ipmap"]
+	if present_ip && len(ipFile) > 0 { 
+        ext := path.Ext(ipFile)
+        useYAML := (ext == ".yaml") || (ext == ".yml")
+        _, err4 = ReadIPMap(ipFile, useYAML, empty)
+    }
+
+	routesFile, present_rt := dictFiles["routes"]
+	if present_rt && len(routesFile) > 0 {
+        ext := path.Ext(routesFile)
+        useYAML := (ext == ".yaml") || (ext == ".yml")
+        PlannedRoutes, err5 = ReadRoutesMap(routesFile, useYAML, empty)
+    }
 	
 	bckgrndRNG := rngstream.New("bckgrnd")
 	u01List = make([]float64, numU01)
@@ -415,14 +377,53 @@ func BuildExperimentNet(evtMgr *evtm.EventManager, dictFiles map[string]string,
 	// StartFlows will create global network portal ActivePortal needed by LoadIPMap
 	StartFlows(evtMgr)
 
-	err4 := LoadIPMap(ipFile)
-	errs := []error{err1, err2, err3, err4}
+	err6 := LoadIPMap(ipFile)
+
+	var err7 error
+	if PlannedRoutes != nil {
+		err7 = createPlannedRoutes(PlannedRoutes)
+	}
+
+	errs := []error{err1, err2, err3, err4, err5, err6, err7}
 
     // StartFeeds will schedule the feed routines
     StartFeeds(evtMgr) 
 
 	// note that nil is returned if all errors are nil
 	return ReportErrs(errs)
+}
+
+// FeedDesc holds attributes that describe a PCAP packet feed
+type FeedDesc struct {
+    Active   bool           // whether the declared feed is actively being used 
+    Dilation float64        // a factor that increases ( > 1.0) or decreases ( < 1.0 )time epoches
+    Name     string         // some identifier
+    SrcType  string         // in {file, unix-socket, net-socket}
+    SrcSpec  string         // depends on SrcType.  For file, is file path relative to inputDir.
+                            // For unix-socket, is absolute path of file used as socket.
+                            // net-socket, is port number (as string)
+    Start    float64        // The virtual time ascribed to the first packet in the feed to arrive.
+    Time     string         // Arrival time of the packet, in microseconds since Unix epoch
+    FirstPcktUnixTime int64   // time since Unix epoch in micro-seconds
+    SimRelease chan bool    // used when feed is socket to block simulation advance until 'next' pckt arrival time is known
+    FeedRelease chan bool   // used (in principle) to stop the feed
+    FileRdr  *filePCAPReader    // when the SrcType is file, a pointer to the corresponding filePCAPReader structure
+    SocketRdr *socketPCAPReader // when the SrcType is not file, a pointer to the corresponding socketPCAPReader structure
+}
+
+// CreateFeedDesc is a simple constructor making a FeedDesc based on an input FeedParams struct
+func CreateFeedDesc(fps *FeedParams) *FeedDesc {
+    fd := new(FeedDesc)
+    fd.Active   = (fps.Active==1)
+    fd.Dilation = fps.Dilation
+    fd.Name     = fps.Name
+    fd.SrcSpec  = fps.SrcSpec
+    fd.SrcType  = fps.SrcType
+    fd.Start    = fps.Start
+    fd.Time     = fps.Time
+    fd.SimRelease   = make(chan bool)
+    fd.FeedRelease = make(chan bool)
+    return fd
 }
 
 // StartFeeds goes through the list of FeedDescs, and for each
@@ -782,14 +783,14 @@ func stringToValueStruct(v string) (valueStruct, []string) {
 var paramObjByID map[int]paramObj
 var paramObjByName map[string]paramObj
 
-var RouterDevByID map[int]*routerDev
-var RouterDevByName map[string]*routerDev
+var RouterDevByID map[int]*RtrDev
+var RouterDevByName map[string]*RtrDev
 
-var EndptDevByID map[int]*endptDev
-var EndptDevByName map[string]*endptDev
+var EndptDevByID map[int]*EndPtDev
+var EndptDevByName map[string]*EndPtDev
 
-var SwitchDevByID map[int]*switchDev
-var SwitchDevByName map[string]*switchDev
+var SwitchDevByID map[int]*SwtchDev
+var SwitchDevByName map[string]*SwtchDev
 
 var FlowByID map[int]*Flow
 var FlowByName map[string]*Flow
@@ -994,186 +995,153 @@ func connectIDs(tg map[int][]int, id1, id2, intrfc1, intrfc2 int) {
 // description of a neighbor of a new node:
 //   its id
 //   the id of the interface to use to connect, if any (0 means none)
-//   whether the connection from the new node is to be a cabled one
-//   whether the connection to the neighbor node is to be a cabled one
 type nbrNode struct {
 	nbrID int
 	intrfcID int
-	nodeCableIntrfc bool
-	nbrCableIntrfc bool
 }
 
-// AddNewConnection creates a connection between the node and a neighbor.
-// give the IDs of both nodes and the ID of the network they
-// share, and an interface type in case interfaces are not found that
-// will make the connection
-func AddNewConnection(homeDevID, nbrDevID, netID int, intrfcMode IntrfcType) {
-	homeDev := TopoDevByID[ homeDevID ]
-	nbrDev  := TopoDevByID[ nbrDevID ]
-
-	var homeIntrfc *intrfcStruct
-	var nbrIntrfc *intrfcStruct	
-
-	net := NetworkByID[ netID ]
-
-	// usually will need one or both of these
-	homeIntrfcName := "intrfc@"+TopoDevByID[homeDevID].DevName()+"-"+TopoDevByID[nbrDevID].DevName()
-	homeIntrfcDesc := IntrfcDesc{Name: homeIntrfcName,
-		Groups: []string{},
-		DevType: DevCodeToStr(homeDev.DevType()),
-		MediaType: StrFromNetworkMedia(net.NetMedia),
-		Device: homeDev.DevName(),		 
-		Cable : "",
-		Carry : []string{},
-		Wireless : []string{},
-		Mode : "",
-		Faces: NetworkByID[ netID ].Name,
-	}
-
-	nbrIntrfcName := "intrfc@"+TopoDevByID[nbrDevID].DevName()+"-"+TopoDevByID[homeDevID].DevName()
-	nbrIntrfcDesc := IntrfcDesc{ Name:nbrIntrfcName,
-		Groups: []string{},
-		DevType: DevCodeToStr(nbrDev.DevType()),
-		MediaType: StrFromNetworkMedia(net.NetMedia),
-		Device: nbrDev.DevName(),		 
-		Cable : "",
-		Carry : []string{},
-		Wireless : []string{},
-		Mode : "",
-		Faces: NetworkByID[ netID ].Name,
-	}
-
-	if intrfcMode == CableMode {	
-		homeIntrfc = createIntrfcStruct(&homeIntrfcDesc)
-		nbrIntrfc = createIntrfcStruct(&nbrIntrfcDesc)
-		homeIntrfc.Cable = nbrIntrfc
-		nbrIntrfc.Cable = homeIntrfc
-
-		homeIntrfc.Mode = CableMode
-		nbrIntrfc.Mode = CableMode
-
-		homeDev.DevAddIntrfc(homeIntrfc)
-		nbrDev.DevAddIntrfc(nbrIntrfc)
-
-	} else {
-		// look for existing interfaces that can be used
-		if intrfcMode == CarryMode {
-			for _, intrfc := range homeDev.DevIntrfcs() {
-				if intrfc.Faces.Number == netID && intrfc.Mode == CarryMode {
-					homeIntrfc = intrfc
-					break
-				}
-			}
-
-			for _, intrfc := range nbrDev.DevIntrfcs() {
-				if intrfc.Faces.Number == netID && intrfc.Mode == CarryMode {
-					nbrIntrfc = intrfc
-					break
-				}
-			}
-		}
-
-		if intrfcMode == WirelessMode {
-			for _, intrfc := range homeDev.DevIntrfcs() {
-				if intrfc.Faces.Number == netID {
-					if intrfc.Cable == nil && intrfc.Mode == WirelessMode {
-						homeIntrfc = intrfc
-						break
-					}
-				}
-			}
-
-			for _, intrfc := range nbrDev.DevIntrfcs() {
-				if intrfc.Faces.Number == netID {
-					if intrfc.Cable == nil && intrfc.Mode == WirelessMode {
-						nbrIntrfc = intrfc
-						break
-					}
-				}
-			}
-		}
-
-		// if we haven't found ones that work, make them
-		if homeIntrfc == nil {
-			homeIntrfc = createIntrfcStruct(&homeIntrfcDesc)
-			homeDev.DevAddIntrfc(homeIntrfc)
-			addDirectedIntrfcs(homeDev.DevID(), homeIntrfc)
-		}
-
-		if nbrIntrfc == nil {
-			nbrIntrfc = createIntrfcStruct(&nbrIntrfcDesc)
-			nbrDev.DevAddIntrfc(nbrIntrfc)
-			addDirectedIntrfcs(nbrDev.DevID(), nbrIntrfc)
-		}
-	}
-
-	// make connections	
-	if intrfcMode == CarryMode {
-		homeIntrfc.Carry = append(homeIntrfc.Carry, nbrIntrfc)
-		nbrIntrfc.Carry  = append(nbrIntrfc.Carry, homeIntrfc)
-	}
-
-	if intrfcMode == WirelessMode {
-		homeIntrfc.Wireless = append(homeIntrfc.Wireless, nbrIntrfc)
-		nbrIntrfc.Wireless = append(nbrIntrfc.Wireless, homeIntrfc)
-	}
-
-	// add the edge to topoGraph 
-	_, present := topoGraph[homeDevID]
-	if !present {
-		topoGraph[homeDevID] = make([]int,0)
-	}
-	topoGraph[homeDevID] = append(topoGraph[homeDevID], nbrDevID)
-
-
-	_, present = topoGraph[nbrDevID]
-	if !present {
-		topoGraph[nbrDevID] = make([]int,0)
-	}
-	topoGraph[nbrDevID]  = append(topoGraph[nbrDevID], homeDevID)
-
-	connectIntrfcs(directedTopoGraph, homeIntrfc.Number, nbrIntrfc.Number)
-	connectIntrfcs(directedTopoGraph, nbrIntrfc.Number, homeIntrfc.Number)
+type connKeyStruct struct {
+	devID1, devID2, netID int
+	mode IntrfcType
 }
 
-// RmConnection removes a connection between the devices listed through the network listed
-func RmConnection(dev1ID, dev2ID, netID int) bool {
-	dev1 := TopoDevByID[dev1ID]
-	dev2 := TopoDevByID[dev2ID]
+type IntrfcPair struct {
+	dev1Intrfc *intrfcStruct
+	dev2Intrfc *intrfcStruct
+}
 
-	var dev1Intrfc *intrfcStruct
-	var dev2Intrfc *intrfcStruct
+var connCache = make(map[connKeyStruct]IntrfcPair)
 
-	// find an interface on dev1 that faces the named network
+func JoiningIntrfcs(dev1ID, dev2ID, netID int, intrfcMode IntrfcType) (*intrfcStruct, *intrfcStruct) {
+	dev1 := TopoDevByID[ dev1ID ]
+	dev2 := TopoDevByID[ dev2ID ]
+
+	var intrfc1, intrfc2 *intrfcStruct
 	for _, intrfc := range dev1.DevIntrfcs() {
-		if intrfc.Faces.Number == netID {
-			dev1Intrfc = intrfc
+		if intrfc.Faces.Number == netID && intrfc.Mode == intrfcMode {
+			intrfc1 = intrfc
 			break
 		}
 	}
+	if intrfc1 == nil {
+		panic("failure to find interface")
+	}
 
-	// find an interface on dev2 that faces the named network
 	for _, intrfc := range dev2.DevIntrfcs() {
-		if intrfc.Faces.Number == netID {
-			dev2Intrfc = intrfc
+		if intrfc.Faces.Number == netID && intrfc.Mode == intrfcMode {
+			intrfc2 = intrfc
 			break
 		}
 	}
-
-	// if either dev1Intrfc or dev2Intrfc are empty we can't do any removal
-	if dev1Intrfc == nil || dev2Intrfc == nil {
-		fmt.Printf("no connection found between %s and %s to remove\n", dev1.DevName(), dev2.DevName())
-		return false
+	if intrfc2 == nil {
+		panic("failure to find interface")
 	}
 
-	// call the routine that removes connections based on knowledge of interfaces
-	removed := rmEdgeIntrfcs(dev1Intrfc, dev2Intrfc, dev1Intrfc.Mode)
-	if !removed {
-		fmt.Printf("no connection found between %s and %s to remove\n", dev1.DevName(), dev2.DevName())
-		return false
-	}
-	return true
+	return intrfc1, intrfc2
 }
+
+func AddConnection(srcDevID int, dstDevID int, netID int, intrfcMode IntrfcType) {
+	// see whether this connection exists already
+	connKey := connKeyStruct{devID1:srcDevID, devID2:dstDevID, netID:netID, mode:intrfcMode}
+	_, connected := connCache[connKey]
+
+	if connected {
+		return
+	}
+
+	srcIntrfc, dstIntrfc := JoiningIntrfcs(srcDevID, dstDevID, netID, intrfcMode)
+	connCache[connKey] = IntrfcPair{dev1Intrfc: srcIntrfc, dev2Intrfc: dstIntrfc}
+
+	dstIntrfcID  := dstIntrfc.Number
+	srcIntrfcID := srcIntrfc.Number
+
+	if intrfcMode == DirectedMode {
+		if !slices.ContainsFunc(srcIntrfc.Direct, 
+			func(intrfc *intrfcStruct) bool { return intrfc.Number == dstIntrfcID}) {
+				srcIntrfc.Direct = append(srcIntrfc.Direct, dstIntrfc)
+		}
+	
+	} else if intrfcMode == NetworkedMode {
+		if !slices.ContainsFunc(srcIntrfc.Networked, 
+			func(intrfc *intrfcStruct) bool { return intrfc.Number == dstIntrfcID}) {
+				srcIntrfc.Networked = append(srcIntrfc.Networked, dstIntrfc)
+		}
+	}
+
+
+	// find the directed nodes representing the interfaces
+	egressNode  := egressIntrfcIDByIntrfcID[ srcIntrfcID]
+	ingressNode := ingressIntrfcIDByIntrfcID[ dstIntrfcID]
+
+	MarkDirectedEdge(connGraph[0], egressNode,  ingressNode, true)
+}
+
+
+func RmConnection(srcDevID int, dstDevID int, netID int, intrfcMode IntrfcType) {
+	// see whether this connection exists already
+	connKey := connKeyStruct{devID1:srcDevID, devID2:dstDevID, netID:netID, mode:intrfcMode}
+	ip, connected := connCache[connKey]
+
+	if !connected {
+		return
+	}
+
+	srcIntrfc  := ip.dev1Intrfc	
+	dstIntrfc  := ip.dev2Intrfc	
+
+	srcIntrfcID := srcIntrfc.Number
+	dstIntrfcID := dstIntrfc.Number
+
+	if intrfcMode == DirectedMode {
+		idx := slices.IndexFunc(srcIntrfc.Direct, 
+			func(intrfc *intrfcStruct) bool { return intrfc.Number == dstIntrfcID}) 
+		if idx > -1 {
+			srcIntrfc.Direct = append(srcIntrfc.Direct[:idx], srcIntrfc.Direct[idx+1:]...)
+		}
+	}
+
+	if intrfcMode == NetworkedMode {
+		idx := slices.IndexFunc(srcIntrfc.Networked, 
+			func(intrfc *intrfcStruct) bool { return intrfc.Number == dstIntrfcID}) 
+		if idx > -1 {
+			srcIntrfc.Networked = append(srcIntrfc.Networked[:idx], srcIntrfc.Networked[idx+1:]...)
+		}
+	}
+	
+	// invalidate routes that use this connection
+	cancelRoutesOnEdge(srcIntrfcID, dstIntrfcID)
+
+	delete(connCache, connKey)
+ 
+	// find the directed nodes representing the interfaces
+	egressNode  := egressIntrfcIDByIntrfcID[ srcIntrfc.Number ]
+	ingressNode := ingressIntrfcIDByIntrfcID[ dstIntrfc.Number ]
+
+	MarkDirectedEdge(connGraph[0], egressNode,  ingressNode, false)
+	MarkDirectedEdge(connGraph[1], ingressNode, egressNode, false)
+}
+
+func MarkDirectedEdge(GF map[int][]Edge, egressNode, ingressNode int, value bool) {
+	edges, present := GF[ egressNode ]
+
+	//fmt.Printf("Marking directed edge %d -> %d by %v\n", egressNode, ingressNode, value)
+
+	if !present {
+		panic("1. sought directed egress interface node not found")
+	}
+
+	for _, edge := range edges {
+		if edge.to == ingressNode {
+			edge.Active = value
+			return	
+		}
+	}
+
+	// create an edge an set it active
+	newEdge := Edge{to: ingressNode, weight: 1.0, Active: true}
+	GF[ egressNode ] = append(GF[ egressNode ], newEdge )		
+}
+
 
 func rmEdgeIntrfcs(homeIntrfc, nbrIntrfc *intrfcStruct, iType IntrfcType) bool {
 	success := rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc, iType)
@@ -1203,14 +1171,11 @@ func rmConnection(itype IntrfcType, homeIntrfc, nbrIntrfc *intrfcStruct) bool {
 		return false
 	}
 
-	// if the interface is a Cable one it is dedicated to the connection and so will be removed.
-	// Carry and Wireless interfaces may be removed if deleting the connection eliminates their reason
-	// for being present	
-	rmHomeIntrfc  := (itype == CableMode)
+	// if the interface is a Direct one it is dedicated to the connection and so will be removed.
+	rmHomeIntrfc  := itype == DirectedMode
 
-	// if a Carry or Wireless connection, look to remove peer from Carry or Wireless list
-	if itype == CarryMode || itype == WirelessMode {
-
+	// if a Networked connection, look to remove peer from networked list
+	if itype == NetworkedMode {
 		// will change 'found' to true when the home interface of interest is found on the device
 		found := false
 
@@ -1221,41 +1186,24 @@ func rmConnection(itype IntrfcType, homeIntrfc, nbrIntrfc *intrfcStruct) bool {
 			if found {
 				break
 			}
-
 			// the interface of interest must face network with ID netID
 			if intrfc.Faces.Number != netID {
 				continue
 			}
 
-			if itype == CarryMode {
-				for idx, peer := range intrfc.Carry {
-					if peer.Number == nbrIntrfcID {
-						// remove the element at position idx
-						intrfc.Carry = append(intrfc.Carry[:idx], intrfc.Carry[idx+1:]...)
+			for idx, peer := range intrfc.Networked {
+				if peer.Number == nbrIntrfcID {
+					// remove the element at position idx
+					intrfc.Networked = append(intrfc.Networked[:idx], intrfc.Networked[idx+1:]...)
 
-						// if we've left the Carry slice empty we take the interface away
-						rmHomeIntrfc = (len(intrfc.Carry) == 0)
-						found = true
-						break
-					}
-				}
-
-			} else if itype == WirelessMode {
-				for idx, peer := range intrfc.Wireless {
-					if peer.Number == nbrIntrfcID {
-						// remove the element at position idx
-						intrfc.Wireless = append(intrfc.Wireless[:idx], intrfc.Wireless[idx+1:]...)
-
-						// if we've left the Wireless slice empty we take the interface away
-						rmHomeIntrfc = (len(intrfc.Wireless) == 0)
-						found = true
-						break
-					}
+					// if we've left the Networked slice empty we take the interface away
+					rmHomeIntrfc = (len(intrfc.Networked) == 0)
+					found = true
+					break
 				}
 			}
 		}
 	}
-
 	// rmHomeIntrfc will tell us whether we need to remove the interface from the device, 
 	// and the directed interfaces from the directed graph
 
@@ -1297,31 +1245,37 @@ func rmConnection(itype IntrfcType, homeIntrfc, nbrIntrfc *intrfcStruct) bool {
 }
 
 func addDirectedIntrfcs(devID int, intrfc *intrfcStruct) {
-
 	// get the source and destination directed nodes associated with this devNodeID
 	directedIDs := devIDToDirectedID[ devID ]
 	egressDevID := directedIDs[0]
 	ingressDevID := directedIDs[1]
-
 	ingressIntrfcID := newNodeID()
+
+	devName := TopoDevByID[ devID ].DevName()
+	intrfcName := intrfc.Name
 
 	// have the interface node hold the directed ID of the destination.
 	// j coordinate is 2 to indicate an ingress interface node
 	ingressIntrfc := intPair{i:ingressDevID, j:2}
 
-	directedNodeType[ ingressIntrfcID ] = fmt.Sprintf("device %s ingress intrfc", TopoDevByID[devID].DevName())
-
+	directedNodeType[ ingressIntrfcID ] = fmt.Sprintf("device %s ingress intrfc %s", devName, intrfcName)
 	directedNodes[ ingressIntrfcID ]  = ingressIntrfc
-
 	directedTopoGraph[ ingressIntrfcID ] = []int{ingressDevID}  // intrfc points to destination endpoint node
+
+	//fmt.Printf("%d : DTG ingress intrfc %s\n", ingressIntrfcID, intrfcName)
+	//fmt.Printf("intrfc %s, %d -> %d\n", intrfcName, ingressIntrfcID, ingressDevID)
 
 	egressIntrfcID := newNodeID()
 	egressIntrfc := intPair{i:egressDevID, j:3}
 
-	directedNodeType[ egressIntrfcID ] = fmt.Sprintf("device %s egress intrfc", TopoDevByID[devID].DevName())
+	directedNodeType[ egressIntrfcID ] = fmt.Sprintf("device %s egress intrfc", devName )
 	directedNodes[ egressIntrfcID ]  = egressIntrfc
 
-	directedTopoGraph[ egressDevID ] = append(directedTopoGraph[ egressDevID ], egressIntrfcID)
+	directedTopoGraph[ egressDevID ] = append( directedTopoGraph[ egressDevID ], egressIntrfcID )
+	directedTopoGraph[ egressIntrfcID ] = []int{}
+
+	//fmt.Printf("%d : DTG egress intrfc %s\n", egressIntrfcID, intrfcName)
+	//fmt.Printf("intrfc %s, %d -> %d\n", intrfc.Name, egressDevID, egressIntrfcID)
 
 	ingressIntrfcIDByIntrfcID[ intrfc.Number ] = ingressIntrfcID 
 	egressIntrfcIDByIntrfcID[ intrfc.Number ]  = egressIntrfcID 
@@ -1336,14 +1290,14 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 	paramObjByID = make(map[int]paramObj)
 	paramObjByName = make(map[string]paramObj)
 
-	EndptDevByID = make(map[int]*endptDev)
-	EndptDevByName = make(map[string]*endptDev)
+	EndptDevByID = make(map[int]*EndPtDev)
+	EndptDevByName = make(map[string]*EndPtDev)
 
-	SwitchDevByID = make(map[int]*switchDev)
-	SwitchDevByName = make(map[string]*switchDev)
+	SwitchDevByID = make(map[int]*SwtchDev)
+	SwitchDevByName = make(map[string]*SwtchDev)
 
-	RouterDevByID = make(map[int]*routerDev)
-	RouterDevByName = make(map[string]*routerDev)
+	RouterDevByID = make(map[int]*RtrDev)
+	RouterDevByName = make(map[string]*RtrDev)
 
 	NetworkByID = make(map[int]*networkStruct)
 	NetworkByName = make(map[string]*networkStruct)
@@ -1453,6 +1407,23 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 
 		// store id -> name for trace
 		tm.AddName(net.Number, net.Name, "network")
+
+		// add pointer to networkStruct for every device
+		// the network names
+		for _, endptName := range netDesc.Endpts {
+			endpt := EndptDevByName[endptName]
+			endpt.EndptNets = append(endpt.EndptNets, net)
+		}
+
+		for _, routerName := range netDesc.Routers {
+			router := RouterDevByName[routerName]
+			router.RouterNets = append(router.RouterNets, net)
+		}
+
+		for _, switchName := range netDesc.Switches {
+			swtch := SwitchDevByName[switchName]
+			swtch.SwitchNets = append(swtch.SwitchNets, net)
+		}
 	}
 
 	// include lists of interfaces for each device
@@ -1462,16 +1433,12 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 			// create a runtime representation from its desc representation
 			is := createIntrfcStruct(&intrfc)
 
-			// save is for reference by id or name
-			IntrfcByID[is.Number] = is
-			IntrfcByName[intrfc.Name] = is
-
 			// for paramObj interface
 			paramObjByID[is.Number] = is
-			paramObjByName[intrfc.Name] = is
+			paramObjByName[is.Name] = is
 
 			// store id -> name for trace
-			tm.AddName(is.Number, intrfc.Name, "interface")
+			tm.AddName(is.Number, is.Name, "interface")
 
 			rtr := RouterDevByName[rtrDesc.Name]
 			rtr.addIntrfc(is)
@@ -1483,16 +1450,12 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 			// create a runtime representation from its desc representation
 			is := createIntrfcStruct(&intrfc)
 
-			// save is for reference by id or name
-			IntrfcByID[is.Number] = is
-			IntrfcByName[intrfc.Name] = is
-
 			// store id -> name for trace
 			tm.AddName(is.Number, intrfc.Name, "interface")
 
 			// for paramObj interface
 			paramObjByID[is.Number] = is
-			paramObjByName[intrfc.Name] = is
+			paramObjByName[is.Name] = is
 
 			// look up endpting endpt, use not from endpt's desc representation
 			endpt := EndptDevByName[endptDesc.Name]
@@ -1505,12 +1468,8 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 			// create a runtime representation from its desc representation
 			is := createIntrfcStruct(&intrfc)
 
-			// save is for reference by id or name
-			IntrfcByID[is.Number] = is
-			IntrfcByName[intrfc.Name] = is
-
 			// store id -> name for trace
-			tm.AddName(is.Number, intrfc.Name, "interface")
+			tm.AddName(is.Number, is.Name, "interface")
 
 			// for paramObj interface
 			paramObjByID[is.Number] = is
@@ -1627,6 +1586,7 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 
         directedNodes[egressNodeID] = egressNode
         directedTopoGraph[egressNodeID] = make([]int,0)
+		//fmt.Printf("%d : DTG egress dev %s\n", egressNodeID, dev.DevName())
 
         ingressNodeID := newNodeID()
 
@@ -1635,6 +1595,7 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 
         directedNodes[ingressNodeID] = ingressNode
         directedTopoGraph[ingressNodeID] = make([]int,0)
+		//fmt.Printf("%d : DTG ingress dev %s\n", ingressNodeID, dev.DevName())
 
         devIDToDirectedID[devID] = []int{egressNodeID, ingressNodeID}
 
@@ -1644,6 +1605,7 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
         // if the device is not an endpoint put an edge from the destination node to the source node
         if dev.DevType() != EndptCode {
             directedTopoGraph[ingressNodeID] = []int{egressNodeID}
+			//fmt.Printf("dev %s, %d -> %d\n", dev.DevName(), ingressNodeID, egressNodeID)
         } 
 
         // find the interfaces on devID, create a node for each 
@@ -1655,50 +1617,58 @@ func createTopoReferences(topoCfg *TopoCfg, tm *TraceManager) {
 		}
 	}
 
-	// put all the connections recorded in the Cabled and Wireless fields into the topoGraph
+	connGraph = buildconnGraph(directedTopoGraph)
+
+	// add the connections expressed in the Direct and Networked slices, these were inserted
+	// by calls to linkIntrfc
+	for dev1ID, dev1 := range TopoDevByID {
+		for _, dev1Intrfc := range dev1.DevIntrfcs() {
+			netID := dev1Intrfc.Faces.Number
+			for _, dev2Intrfc := range dev1Intrfc.Direct {
+				dev2ID := dev2Intrfc.Device.DevID()
+				AddConnection( dev1ID, dev2ID, netID, dev1Intrfc.Mode)
+			}
+		
+			for _, dev2Intrfc := range dev1Intrfc.Networked {
+				dev2ID := dev2Intrfc.Device.DevID()
+				AddConnection( dev1ID, dev2ID, netID, dev1Intrfc.Mode)
+			}
+		}
+	}	
+
+	// put all the connections recorded in the Direct and Networked fields into the topoGraph
     for didx := 0; didx < len(sortedIDs); didx += 1 {
 		devID := sortedIDs[didx]
         dev := TopoDevByID[devID]
 
-		for _, intrfc := range dev.DevIntrfcs() {
-			connected := false
-			if intrfc.Cable != nil && compatibleIntrfcs(intrfc, intrfc.Cable) {
-				nbrID := intrfc.Cable.Device.DevID()
-				connectIDs(topoGraph, devID, nbrID, intrfc.Number, intrfc.Cable.Number)
-                connectIntrfcs(directedTopoGraph, intrfc.Number, intrfc.Cable.Number)
-				connected = true
-			}
-
-			if !connected && intrfc.Mode == CarryMode {
-				for _, cintrfc := range intrfc.Carry {
-					if compatibleIntrfcs(intrfc, cintrfc) {
-						nbrID := cintrfc.Device.DevID()
-						connectIDs(topoGraph, devID, nbrID, intrfc.Number, cintrfc.Number)
-                        connectIntrfcs(directedTopoGraph, intrfc.Number, cintrfc.Number)
-						connected = true
-					}
+		for _, intrfc := range dev.DevIntrfcs()	{
+			devID := intrfc.Device.DevID()
+			netID := intrfc.Faces.Number
+			if len(intrfc.Direct) > 0 { 
+				for _, nbrIntrfc := range intrfc.Direct {
+					nbrID := nbrIntrfc.Device.DevID()	
+					connectIDs(topoGraph, devID, nbrID, intrfc.Number, nbrIntrfc.Number)
+					connectIntrfcs(directedTopoGraph,   intrfc.Number, nbrIntrfc.Number)
+					AddConnection(devID, nbrID,	netID, DirectedMode)
 				}
 			}
 
-
-			if !connected && intrfc.Mode == WirelessMode {
-				for _, conn := range intrfc.Wireless {
-					nbrID := conn.Device.DevID()
-					connectIDs(topoGraph, devID, nbrID, intrfc.Number, conn.Number)
-                    connectIntrfcs(directedTopoGraph, intrfc.Number, conn.Number)
+			if len(intrfc.Networked) > 0 { 
+				for _, nbrIntrfc := range intrfc.Networked {
+					nbrID := nbrIntrfc.Device.DevID()	
+					connectIDs(topoGraph, devID, nbrID, intrfc.Number, nbrIntrfc.Number)
+					connectIntrfcs(directedTopoGraph,   intrfc.Number, nbrIntrfc.Number)
+					AddConnection(devID, nbrID,	netID, NetworkedMode)
 				}
 			}
 		}
-	 }
+	}
 }
 
-// add an edge between the node and a neighbor.
-// give the IDs of both nodes and the ID of the network they
-// share, and an interface type in case interfaces are not found that
-// will make the connection
 func rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc *intrfcStruct, itype IntrfcType) bool {
 	homeDev := homeIntrfc.Device
 	nbrDev  := nbrIntrfc.Device
+
 	homeID  := homeDev.DevID()
 	nbrID   := nbrDev.DevID()
 
@@ -1715,10 +1685,12 @@ func rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc *intrfcStruct, itype IntrfcType) boo
 
 	for _, intrfc := range homeDev.DevIntrfcs() {
 		switch itype {
-			case CableMode:
-				if (intrfc.Cable != nil) && (intrfc.Cable.Device).DevID() == nbrID {
+			case DirectedMode :
+				peer := intrfc.Direct[0].Device
+				peerID := peer.DevID()
+				if (len(intrfc.Direct) > 0) && (peerID == nbrID) {
 					// found it
-					success = rmConnection(CableMode, intrfc, intrfc.Cable)
+					success = rmConnection(DirectedMode, intrfc, intrfc.Direct[0])
 					if success {
 						return false
 					}
@@ -1726,10 +1698,10 @@ func rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc *intrfcStruct, itype IntrfcType) boo
 					break
 				}
 
-			case CarryMode:
-				for _, nbrIntrfc := range intrfc.Carry {
+			case NetworkedMode:
+				for _, nbrIntrfc := range intrfc.Networked {
 					if nbrIntrfc.Device.DevID() == nbrID {
-						success = rmConnection(CarryMode, intrfc, nbrIntrfc)
+						success = rmConnection(NetworkedMode, intrfc, nbrIntrfc)
 						if success {
 							return false
 						}
@@ -1737,18 +1709,6 @@ func rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc *intrfcStruct, itype IntrfcType) boo
 						break
 					}
 				}
-
-			case WirelessMode:
-				for _, nbrIntrfc := range intrfc.Wireless {
-					if nbrIntrfc.Device.DevID() == nbrID {
-						success = rmConnection(WirelessMode, intrfc, nbrIntrfc)
-						if !success {
-							return false
-						}
-						found = true
-						break
-					}
-				}	
 		}
 
 		if found {
@@ -1762,15 +1722,6 @@ func rmEdgeIntrfcHome(homeIntrfc, nbrIntrfc *intrfcStruct, itype IntrfcType) boo
 func createBgfStruct(fd *FlowDesc) *Flow {
 	bfg := CreateFlow(fd.Name, fd.SrcDev, fd.DstDev, fd.ReqRate, fd.FrameSize, fd.Mode, 0, fd.Groups)
 	return bfg
-}
-
-// compatibleIntrfcs checks whether the named pair of interfaces are compatible
-// w.r.t. their state on cable, carry, and wireless
-func compatibleIntrfcs(intrfc1, intrfc2 *intrfcStruct) bool {
-	if intrfc1.Cable != nil && intrfc2.Cable != nil {
-		return true
-	}
-	return len(intrfc1.Carry) > 0 && len(intrfc2.Carry) > 0
 }
 
 // addTopoDevLookup puts a new entry in the TopoDevByID and TopoDevByName
@@ -1793,7 +1744,7 @@ func addTopoDevLookup(tdID int, tdName string, td TopoDev) {
 
 // Initialize the data structures for the background computation component
 // of the given endpoint
-func InitializeBckgrndEndpt(evtMgr *evtm.EventManager, endptDev *endptDev) {
+func InitializeBckgrndEndpt(evtMgr *evtm.EventManager, endptDev *EndPtDev) {
 	if !(endptDev.EndptState.BckgrndRate > 0.0) {
 		return
 	}
@@ -1836,4 +1787,179 @@ func InitializeBckgrnd(evtMgr *evtm.EventManager) {
 	}
 }
 
+type argType int
+const (
+	floatType argType = iota
+	intType 
+	boolType
+	strType
+)
 
+func UnwrapInt(wrapped string) int {
+	if !strings.Contains(wrapped, "INT") {
+		panic("UnwrapInt asked to unwrapping non-INT string")
+	}
+	modified := strings.Replace(wrapped,"INT","",1)
+	modified = strings.ReplaceAll(modified,"(","")
+	modified = strings.ReplaceAll(modified,")","")
+	value, err := strconv.Atoi(modified)
+	if err != nil {
+		fmt.Printf("UnwrapInt asked to unwrap %s\n", wrapped)
+		panic(err)
+	}
+	return value
+}
+
+func UnwrapFloat(wrapped string) float64 {
+	if !strings.Contains(wrapped, "FLOAT") {
+		panic("UnwrapFloat asked to unwrapping non-FLOAT string")
+	}
+
+	modified := strings.Replace(wrapped,"FLOAT","",1)
+	modified = strings.ReplaceAll(modified,"(","")
+	modified = strings.ReplaceAll(modified,")","")
+	value, err := strconv.ParseFloat(modified, 64)
+	if err != nil {
+		fmt.Printf("UnwrapFloat asked to unwrap %s\n", wrapped)
+		panic(err)
+	}
+	return value
+}
+
+func UnwrapBool(wrapped string) bool {
+	if !strings.Contains(wrapped, "BOOL") {
+		panic("UnwrapBool asked to unwrapping non-BOOL string")
+	}
+
+	modified := strings.Replace(wrapped,"BOOL","",1)
+	modified = strings.ReplaceAll(modified,"(","")
+	modified = strings.ReplaceAll(modified,")","")
+
+	// if modfied is "1" or "True", or "true", or "T" return True
+	if modified == "1" || modified == "True" || modified == "true" || modified == "T" {
+		return true
+	}
+
+	if modified == "0" || modified == "False" || modified == "false" || modified == "F" {
+		return false
+	}
+	fmt.Printf("UnwrapBool asked to unwrap %s\n", wrapped)
+	panic("bye")
+}
+	
+func UnwrapStr(wrapped string) string {
+	if !strings.Contains(wrapped, "STR") {
+		panic("UnwrapStr asked to unwrapping non-STR string")
+	}
+
+	modified := strings.Replace(wrapped,"STR","",1)
+	modified = strings.ReplaceAll(modified,"(","")
+	modified = strings.ReplaceAll(modified,")","")
+	return modified
+}
+
+func Unwrap(wrapped string) (argType, string) {
+	if strings.Contains(wrapped, "INT") {
+		value := UnwrapInt(wrapped)
+		return intType, string(value)
+	}
+
+	if strings.Contains(wrapped, "FLOAT") {
+		value := UnwrapFloat(wrapped)
+		vf := strconv.FormatFloat(value, 'f', -1, 64)
+		return floatType, vf
+	}
+
+	if strings.Contains(wrapped, "BOOL") {
+		value := UnwrapBool(wrapped)
+		vb := strconv.FormatBool(value)
+		return boolType, vb
+	}
+
+	if strings.Contains(wrapped, "STR") {
+		value := UnwrapStr(wrapped)
+		return strType, value
+	}
+
+	fmt.Printf("Unwrap given unwrappable string %s\n", wrapped)
+	return strType, ""
+}
+
+func SharedNetworks(dev1ID, dev2ID int) ([]int, []int) {
+	dev1 := TopoDevByID[dev1ID]
+	dev2 := TopoDevByID[dev2ID]
+
+	nets1 := make(map[int]bool)
+	nets2 := make(map[int]bool)
+
+	for _, intrfc1 := range dev1.DevIntrfcs() {
+		if len(intrfc1.Direct) > 0 {
+			nets1[intrfc1.Faces.Number] = true
+		} 
+		if len(intrfc1.Networked) > 0 {
+			nets1[intrfc1.Faces.Number] = true
+		}
+	}
+
+	for _, intrfc2 := range dev2.DevIntrfcs() {
+		if len(intrfc2.Direct) > 0 {
+			nets2[intrfc2.Faces.Number] = true
+		}
+ 
+		if len(intrfc2.Networked) > 0 {
+			nets2[intrfc2.Faces.Number] = true
+		}
+	}
+
+	shared_nets := make(map[int]bool)
+	for net1 := range nets1 {
+		_, present := nets2[net1]
+		if present {
+			shared_nets[net1] = true
+		}
+	}
+
+	for net2 := range nets2 {
+		_, present := nets1[net2]
+		if present {
+			shared_nets[net2] = true
+		}
+	}
+	shared_rtn := []int{}	
+	for net := range shared_nets {
+		shared_rtn = append(shared_rtn, net)
+	}
+
+	nets1 = make(map[int]bool)
+	nets2 = make(map[int]bool)
+
+	for _, net := range dev1.DevNets() {
+		nets1[net.Number] = true
+	}	
+ 
+	for _, net := range dev2.DevNets() {
+		nets2[net.Number] = true
+	}	
+
+	potential_nets := make(map[int]bool)
+	for net1 := range nets1 {
+		_, present := nets2[net1]
+		if present {
+			potential_nets[net1] = true
+		}
+	}
+
+	for net2 := range nets2 {
+		_, present := nets1[net2]
+		if present {
+			potential_nets[net2] = true
+		}
+	}
+
+	potential_rtn := []int{}	
+	for net := range potential_nets {
+		potential_rtn = append(potential_rtn, net)
+	}
+	return shared_rtn, potential_rtn
+}	
+			

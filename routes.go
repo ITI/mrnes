@@ -4,8 +4,14 @@ package mrnes
 
 import (
 	"fmt"
+    "os"
 	"container/heap"
+	"encoding/json"
 	"sort"
+	"gopkg.in/yaml.v3"
+	"regexp"
+	"strings"
+	"net"
 )
 
 // The general approach we use is to convert a MrNesBits representation of the network
@@ -156,6 +162,10 @@ func intrfcsBetween(rsA, rsB int) (int, int) {
 // they do not need to be rediscovered
 var pcktRtCache map[rtEndpts]*[]intrfcsToDev = make(map[rtEndpts]*[]intrfcsToDev)
 
+// for each edge in some route keep track of the cached routes that use that edge.
+// Used to cancel edges when the underlaying topology changes
+var RoutesOnEdge map[intPair][]rtEndpts = make(map[intPair][]rtEndpts)
+
 // findRoute analyzes the topology to discover a least-cost sequence
 // of interfaces through which to pass in order to pass from the source device
 // whose ID is given to the destination device.  intrfc is true when
@@ -212,26 +222,41 @@ func findRoute(srcID, dstID int, srcIntrfc, dstIntrfc bool) *[]intrfcsToDev {
 		// from the previous device and the interface into which the route passes to reach devID
 		srcIntrfcID, dstIntrfcID := intrfcsBetween(route[idx-1], devID)
 
-		dstIntrfc := IntrfcByID[dstIntrfcID]
-
-		// if 'cable' is nil we're pointing through a network and
-		// use its id
-		// if dstIntrfc.Cable == nil {
-		//		networkID = dstIntrfc.Faces.Number
-		// }
-		networkID := dstIntrfc.Faces.Number
+		networkID := IntrfcByID[ dstIntrfcID ].Faces.Number
 
 		istp := intrfcsToDev{srcIntrfcID: srcIntrfcID, dstIntrfcID: dstIntrfcID, 
 			netID: networkID, devID: devID}
 		routePlan = append(routePlan, istp)
+
+		// remember the key used to cache this route
+		edgeIntrfcs := intPair{i:srcIntrfcID, j:dstIntrfcID}
+		_, present := RoutesOnEdge[edgeIntrfcs]
+		if !present {
+			RoutesOnEdge[edgeIntrfcs] = make([]rtEndpts,0)
+		}
+		RoutesOnEdge[edgeIntrfcs] = append(RoutesOnEdge[edgeIntrfcs], endpoints)
 	}
 	pcktRtCache[endpoints] = &routePlan
 	return &routePlan
 }
 
+func cancelRoutesOnEdge(srcIntrfcID, dstIntrfcID int) {
+	edgeIntrfcs := intPair{i:srcIntrfcID, j:dstIntrfcID}
+	routes, present := RoutesOnEdge[edgeIntrfcs]
+	if present {
+		for _, endpt := range routes {
+			delete(pcktRtCache, endpt)
+		}
+	}
 
-// data structures and code for bidirectional Dijkstra's shortest path algorithm
-
+	edgeIntrfcs = intPair{i:dstIntrfcID, j:srcIntrfcID}
+	routes, present = RoutesOnEdge[edgeIntrfcs]
+	if present {
+		for _, endpt := range routes {
+			delete(pcktRtCache, endpt)
+		}
+	}
+}
 
 type Edge struct {
 	to     int
@@ -464,11 +489,202 @@ func buildconnGraph(edges map[int][]int) []Graph {
 			}
 			weightedEdge := Edge{to: nbrID, weight: wgt, Active: true}
 			gF[nodeID] = append(gF[nodeID], weightedEdge)
+
 			weightedEdge = Edge{to: nodeID, weight: wgt, Active: true}
-			gR[nodeID] = append(gR[nodeID], weightedEdge)
+			gR[nbrID] = append(gR[nbrID], weightedEdge)
 		}
 	}
 	connGraphBuilt = true
 	return []Graph{gF, gR}
 }
 
+func activateEdge(gF, gR Graph, srcIntrfcID, dstIntrfcID, netID int) {
+	// find the egress side of srcIntrfcID in the directed graph
+	directedSrcID, found_src := egressIntrfcIDByIntrfcID[srcIntrfcID]	
+
+	// find the ingress side of dstIntrfcID in the directed graph
+	directedDstID, found_dst := ingressIntrfcIDByIntrfcID[dstIntrfcID]	
+
+	if !found_src || !found_dst {
+		panic("interfaces not found in directed graph")
+	}
+
+	_, present_s := gF[directedSrcID]
+	_, present_d := gF[directedDstID]
+	if !present_s || !present_d {
+		panic("directed interface nodes not found in directed graph")
+	}
+}
+
+
+type PlannedRoute struct {
+	Name  string `json:"name" yaml:"name"`
+	Desc  string `json:"desc" yaml:"desc"`
+	Src   string `json:"src" yaml:"src"`
+	Dst   string `json:"dst" yaml:"dst"`
+	Steps string `json:"steps" yaml:"steps"`
+}
+
+type PlannedRouteStruct struct {
+	Routes []PlannedRoute `json:"routes" yaml:"routes"`
+}
+ 
+var PlannedRoutes *PlannedRouteStruct
+var EmptyPlannedRoutes = PlannedRouteStruct{ Routes: []PlannedRoute{}}
+
+// ReadRoutesMap deserializes a byte slice holding a list of route specifications
+// If the input argument of dict (those bytes) is empty, the file whose name is given is read
+// to acquire them.  A deserialized representation is returned, or an error if one is generated
+// from a file read or the deserialization.
+//
+func ReadRoutesMap(filename string, useYAML bool, dict []byte) (*PlannedRouteStruct, error) {
+	var err error
+
+	// if the dict slice of bytes is empty we get them from the file whose name is an argument
+	if len(dict) == 0 {
+
+		// no routes file being present is OK, just return an empty Routes structure
+		_, err := os.Stat(filename)
+		if err != nil { 
+			PlannedRoutes = &EmptyPlannedRoutes
+			return &EmptyPlannedRoutes, nil
+		}
+
+		dict, err = os.ReadFile(filename)
+		if err != nil {
+			panic(err)
+		}	
+	}
+
+	example := PlannedRouteStruct{}
+
+	if useYAML {
+		err = yaml.Unmarshal(dict, &example)
+	} else {
+		err = json.Unmarshal(dict, &example)
+	}
+
+	if err != nil {
+        fmt.Print(err)
+		return nil, err
+	}
+
+	return &example, nil
+}
+
+func isValidIP(ipString string) bool {
+	ip := net.ParseIP(ipString)
+	return ip != nil
+}
+
+func createPlannedRoutes(pr *PlannedRouteStruct) error {
+	re := regexp.MustCompile(`\s+`)
+	errs := []string{}
+
+	for _, route := range pr.Routes {
+		steps := strings.Split(route.Steps,",")
+		for idx := 0; idx< len(steps); idx++ {
+			steps[idx] = re.ReplaceAllString(steps[idx],"")
+		}
+
+        // if the source is an IP address we need to find the device
+        // that holds the interface to which the IP address is bound
+        srcDevName := route.Src
+		srcIntrfc := false
+        if isValidIP(route.Src) {
+			_, present := ActivePortal.IPToName.NameByIntIP[route.Src]
+			if !present {
+				errs = append(errs, fmt.Sprintf("planned route source IP %s not known to simulation", route.Src))
+			}
+			srcDevName = ActivePortal.IPToName.NameByIntIP[route.Src]
+			srcIntrfc = true
+        } 
+		srcDev, present := TopoDevByName[srcDevName]
+		if !present {
+			errs = append(errs, fmt.Sprintf("planned route source device name %s not known to simulation", route.Src))
+		}
+		srcDevID := srcDev.DevID() 
+
+        // if the destination is an IP address we need to find the device
+        // that holds the interface to which the IP address is bound
+        dstDevName := route.Dst
+		dstIntrfc := false
+        if isValidIP(route.Dst) {
+            _, present := ActivePortal.IPToName.NameByIntIP[route.Dst] 
+			if !present {
+				errs = append(errs, fmt.Sprintf("planned route destination IP %s not known to simulation", route.Dst))
+			}
+			dstDevName = ActivePortal.IPToName.NameByIntIP[route.Dst]
+			dstIntrfc = true
+        }
+        dstDev, present := TopoDevByName[dstDevName]
+		if !present {
+			errs = append(errs, fmt.Sprintf("planned route destination device name %s not known to simulation", route.Dst))
+		}
+        dstDevID := dstDev.DevID() 
+		endpoints := rtEndpts{srcID: srcDevID, dstID: dstDevID, srcIntrfc:srcIntrfc, dstIntrfc:dstIntrfc}
+
+        devs := []int{srcDevID}
+ 
+        // if the route is a sequence of networks we need to find the devices
+        // between then
+        if route.Desc == "network" {
+            // the first item in the network list is the network in which the source device
+            // approaches the sequence of networks, the last item is holds the network with the destination
+            //  For adjacent networks in the sequence find a device that spans them
+            for idx:= 1; idx<len(steps); idx++ {
+                rtrID, err := spanningRtr(steps[idx-1], steps[idx])  
+
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("no device spanning networks %s and %s found processing planned route",
+						steps[idx-1], steps[idx]))
+				} else {
+					devs = append(devs, rtrID)
+				}
+			}
+			devs = append(devs, dstDevID)
+        } else {
+			// for a device sequence the first id is the source and the last id is the target
+			for idx := 1; idx<len(steps); idx++ {
+				dev, present := TopoDevByName[steps[idx]]
+				if !present {
+					errs = append(errs, fmt.Sprintf("device name %s in planned route not known to simulator", steps[idx]))	
+				}
+				devID := dev.DevID()
+				devs = append(devs, devID)
+			}
+		} 
+
+		// turn the sequence of device ids into a route
+		routePlan := make([]intrfcsToDev, 0)
+
+		// touch each device named in the route discovered from the graph analysis
+		for idx := 1; idx < len(devs); idx++ {
+
+			// what's the ID of the device at this step of the route?
+			devID := devs[idx]
+
+			// what are the identities of the interface out of which the devs passes
+			// from the previous device and the interface into which the devs passes to reach devID
+			srcIntrfcID, dstIntrfcID := intrfcsBetween(devs[idx-1], devID)
+			networkID := IntrfcByID[ dstIntrfcID ].Faces.Number
+
+			istp := intrfcsToDev{srcIntrfcID: srcIntrfcID, dstIntrfcID: dstIntrfcID, 
+				netID: networkID, devID: devID}
+			routePlan = append(routePlan, istp)
+
+			// remember the key used to cache this devs
+			edgeIntrfcs := intPair{i:srcIntrfcID, j:dstIntrfcID}
+			_, present := RoutesOnEdge[edgeIntrfcs]
+			if !present {
+				RoutesOnEdge[edgeIntrfcs] = make([]rtEndpts,0)
+			}
+			RoutesOnEdge[edgeIntrfcs] = append(RoutesOnEdge[edgeIntrfcs], endpoints)
+		}
+		pcktRtCache[endpoints] = &routePlan
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf(strings.Join(errs, ","))
+	}
+	return nil
+}

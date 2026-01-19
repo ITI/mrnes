@@ -170,7 +170,10 @@ func (iqs *intrfcQStruct) addNetworkMsg(evtMgr *evtm.EventManager, nm *NetworkMs
 
 		nxtMsg := iqs.msgQueue[0].nm
 		serviceTime := computeServiceTime(nxtMsg.MsgLen, intrfc.State.Bndwdth)
-		advanced, qDelay := iqs.strmQ.queueingDelay(time, nxtMsg.intrfcArr, serviceTime, nxtMsg.prevIntrfcID)
+
+		// see whether packet is delayed by prior arrival of stream data, this will be indicated
+		// with advanced being true and qDelay giving the delay suffered
+		advanced, qDelay := iqs.strmQ.queueingDelay(time, nxtMsg.intrfcArr, serviceTime, nxtMsg.PrevIntrfcID)
 
 		msrArrivals = false
 
@@ -282,6 +285,7 @@ type NetworkPortal struct {
     ExternEntry   evtm.EventHandlerFunction  // function to call on receipt of a packet from the exterior
     CopyMetaData  func(*NetworkMsg) // function to call to copy meta on network traffic re-entering application layer 
     NumExecThreads int
+	Param         map[string]string // parameter dictionary
 }
 
 func (np *NetworkPortal) NewExecID() int {
@@ -656,20 +660,22 @@ type TopoDev interface {
 	DevType() DevCode             // every device is one of the devCode types
 	DevModel() string             // model (or CPU) of device
 	DevIntrfcs() []*intrfcStruct  // we can get from devices a list of the interfaces they endpt, if any
+	DevNets()    []*networkStruct  // we can get from devices a list of the networks they may join
 	DevAddIntrfc(*intrfcStruct)   // add a new interface to this device
     DevRmIntrfc(*intrfcStruct) bool  // remove the identified interface from the device
-	DevDelay(*NetworkMsg, float64, TransitType) float64 
+	DevDelay(*NetworkMsg, float64, TransitType) float64
 	DevState() any                // every device as a structure of state that can be accessed
 	DevRng() *rngstream.RngStream // every device has its own RNG stream
 	DevAddActive(*NetworkMsg)     // add the connectID argument to the device's list of active connections
 	DevRmActive(int)              // remove the connectID argument to the device's list of active connections
 	DevForward() DFS              // index by FlowID, yields map of ingress intrfc ID to egress intrfc ID
+	DevUserDefined() any
 	LogNetEvent(vrtime.Time, *NetworkMsg, string)
 }
 
 // paramObj interface is satisfied by every network object that
 // can be configured at run-time with performance parameters. These
-// are intrfcStruct, networkStruct, switchDev, endptDev, routerDev
+// are intrfcStruct, networkStruct, SwtchDev, EndPtDev, RtrDev
 type paramObj interface {
 	matchParam(string, string) bool
 	setParam(string, valueStruct)
@@ -678,23 +684,17 @@ type paramObj interface {
 }
 
 type IntrfcType int
-const ( CableMode IntrfcType = iota
-		CarryMode 
-		WirelessMode
-		DirectedMode
+const ( DirectedMode = iota
+		NetworkedMode
 		Unspecified
 )
 
 func StrToIntrfcType(itype_str string) IntrfcType {
 	switch itype_str {
-		case "cable", "Cable":
-			return CableMode
-		case "carry", "Carry":
-			return CarryMode
-		case "wireless", "Wireless":
-			return WirelessMode
 		case "directed", "Directed":
 			return DirectedMode
+		case "networked", "Networked":
+			return NetworkedMode
 		default:
 			return Unspecified
 	}
@@ -708,15 +708,20 @@ type intrfcStruct struct {
 	Number    int             // unique integer id, probably generated automatically
 	HashID    uint32          // unique identifier based on hashing name, device, network faced
 	DevType   DevCode         // device code of the device holding the interface
-	Mode      IntrfcType     // whether interface has cable, or just connects or just connects 
+	Mode      IntrfcType      // whether interface has cable, or just connects 
 	Media     NetworkMedia    // media of the network the interface interacts with
 	Device    TopoDev         // pointer to the device holding the interface
 	PrmDev    paramObj        // pointer to the device holding the interface as a paramObj
-	Cable     *intrfcStruct   // For a wired interface, points to the "other" interface in the connection
-	Carry     []*intrfcStruct // points to the "other" interface in a connection
 	FlowModel string          // code for method for introducing delay due to flows
-	Wireless  []*intrfcStruct // For a wired interface, points to the "other" interface in the connection
 	Faces     *networkStruct  // pointer to the network the interface interacts with
+
+	Direct    []*intrfcStruct
+	Networked []*intrfcStruct
+
+	IngressFunc map[string]string
+	EgressFunc map[string]string
+	Param map[string]string
+
 	State     *intrfcState    // pointer to the interface's block of state information
 }
 
@@ -732,10 +737,13 @@ type intrfcState struct {
 	EgressTransit       bool
 	EgressTransitMsgID  int
 
+    IngressOpEndService float64
+    EgressOpEndService float64
+
 	MTU   int         // maximum packet size (bytes)
 	Trace bool        // switch for calling add trace
 	Drop  bool        // whether to permit packet drops
-    FastFlowSim bool // whether to use M/D/1 sampling for flow-induced queueing delay
+    FastFlowSim bool  // whether to use M/D/1 sampling for flow-induced queueing delay
 
 	ToIngress   map[int]float64 // sum of flow rates into ingress side of device
 	ThruIngress map[int]float64 // sum of flow rates out of ingress side of device
@@ -764,6 +772,9 @@ func createIntrfcState(intrfc *intrfcStruct) *intrfcState {
 	iss.EgressLambda = 0.0
 	iss.IngressLambda = 0.0
 
+    iss.IngressOpEndService = 0.0
+    iss.EgressOpEndService = 0.0
+
     iss.FastFlowSim = true
 	iss.IngressIntrfcQ = createIntrfcQueue(intrfc, true)
 
@@ -788,6 +799,8 @@ func createIntrfcStruct(intrfc *IntrfcDesc) *intrfcStruct {
 
 	// unique id is locally generated
 	is.Number = nxtID()
+
+	is.Faces = NetworkByName[intrfc.Faces]
 
 	// desc representation codes the device type as a string
 	switch intrfc.DevType {
@@ -815,9 +828,30 @@ func createIntrfcStruct(intrfc *IntrfcDesc) *intrfcStruct {
 		is.Media = UnknownMedia
 	}
 
-	is.Wireless = make([]*intrfcStruct, 0)
-	is.Carry = make([]*intrfcStruct, 0)
 	is.State = createIntrfcState(is)
+
+	// Direct and Networked need to wait until we have all interfaces
+	is.Direct = make([]*intrfcStruct, 0)
+	is.Networked = make([]*intrfcStruct, 0)
+
+	is.EgressFunc  = make(map[string]string)
+	for key, value := range intrfc.EgressFunc {
+		is.EgressFunc[key] = value
+	}
+
+	is.IngressFunc  = make(map[string]string)
+	for key, value := range intrfc.IngressFunc {
+		is.IngressFunc[key] = value
+	}
+
+	is.Param = make(map[string]string)
+	for key, value := range intrfc.Param {
+		is.Param[key] = value
+	}
+
+	IntrfcByID[is.Number] = is
+	IntrfcByName[is.Name] = is
+
 	return is
 }
 
@@ -967,43 +1001,66 @@ func (intrfc *intrfcStruct) paramObjName() string {
 	return intrfc.Name
 }
 
-// linkIntrfcStruct sets the 'connect' and 'faces' values
+// linkIntrfcStruct sets the connection related fields
 // of an intrfcStruct based on the names coded in a IntrfcDesc.
 func linkIntrfcStruct(intrfcDesc *IntrfcDesc) {
 	// look up the intrfcStruct corresponding to the interface named in input intrfc
-	is := IntrfcByName[intrfcDesc.Name]
+	is  := IntrfcByName[ intrfcDesc.Name ]
+	netName := intrfcDesc.Faces
+	net := NetworkByName[ netName ]
+	netID := net.Number
+	is.Faces = net
+	devID := is.Device.DevID()
 
-	// in IntrfcDesc the 'Cable' field is a string, holding the name of the target interface
-	if len(intrfcDesc.Cable) > 0 {
-		_, present := IntrfcByName[intrfcDesc.Cable]
-		if !present {
-			panic(fmt.Errorf("intrfc cable connection goof"))
-		}
-		is.Cable = IntrfcByName[intrfcDesc.Cable]
-		is.Mode  = CableMode
-	}
-
-	// in IntrfcDesc the 'Cable' field is a string, holding the name of the target interface
-	if len(intrfcDesc.Carry) > 0 {
-		for _, cintrfcName := range intrfcDesc.Carry {
-			_, present := IntrfcByName[cintrfcName]
+	// in IntrfcDesc the slice 'Direct' holds strings containing the names of interfaces 
+	if len(intrfcDesc.Direct) > 0 {
+		for _, peerIntrfcName := range intrfcDesc.Direct {
+			peerIntrfc, present := IntrfcByName[peerIntrfcName]
 			if !present {
-				panic(fmt.Errorf("intrfc cable connection goof"))
+				panic(fmt.Errorf("intrfc direct connection goof"))
 			}
-			is.Carry = append(is.Carry, IntrfcByName[cintrfcName])
-			is.Mode = StrToIntrfcType(intrfcDesc.Mode)
-			if is.Mode == Unspecified {
-				is.Mode = CarryMode
-			}
+			is.Direct = append(is.Direct, peerIntrfc)
+			is.Mode  = DirectedMode
 		}
 	}
 
-	if len(intrfcDesc.Wireless) > 0 {
-		for _, IntrfcName := range intrfcDesc.Wireless {
-			is.Wireless = append(is.Wireless, IntrfcByName[IntrfcName])
-			is.Mode = StrToIntrfcType(intrfcDesc.Mode)
-			if is.Mode == Unspecified {
-				is.Mode = WirelessMode
+	if len(intrfcDesc.Networked) > 0 {
+		is.Mode = NetworkedMode
+		for _, peerName := range intrfcDesc.Networked {
+			if peerName == "*" {
+				// find all devices on the network, find their interfaces that face
+				// this network, and connect to them
+				devs := make([]TopoDev, 0)
+				for _, rtr := range net.NetRouters {
+					devs = append(devs, rtr)
+				}
+				
+				for _, swtch := range net.NetSwitches {
+					devs = append(devs, swtch)
+				}
+				
+				for _, endpt := range net.NetEndpts {
+					devs = append(devs, endpt)
+				}
+
+				for _, dev := range devs {
+					if dev.DevID() == devID {
+						continue
+					}
+
+					for _, intrfc := range dev.DevIntrfcs() {
+						if intrfc.Faces.Number == netID {
+							is.Networked = append(is.Networked, intrfc)
+						}
+					}
+				}							
+			} else {	
+				peerIntrfc, present := IntrfcByName[peerName]
+				if !present {
+					panic(fmt.Errorf("intrfc direct connection goof"))
+				}
+				is.Networked = append(is.Networked, peerIntrfc)
+				is.Mode = NetworkedMode
 			}
 		}
 	}
@@ -1011,7 +1068,7 @@ func linkIntrfcStruct(intrfcDesc *IntrfcDesc) {
 	// in IntrfcDesc the 'Faces' field is a string, holding the name of the network the interface
 	// interacts with
 	if len(intrfcDesc.Faces) > 0 {
-		is.Faces = NetworkByName[intrfcDesc.Faces]
+		is.Faces = net
 	}
 	is.HashID = hashIntrfcID(is)
 }
@@ -1109,9 +1166,9 @@ type networkStruct struct {
 	Number      int           // unique integer id
 	NetScale    NetworkScale  // type, e.g., LAN, WAN, etc.
 	NetMedia    NetworkMedia  // communication fabric, e.g., wired, wireless
-	NetRouters  []*routerDev  // list of pointers to routerDevs with interfaces that face this subnetwork
-	NetSwitches []*switchDev  // list of pointers to routerDevs with interfaces that face this subnetwork
-	NetEndpts   []*endptDev   // list of pointers to routerDevs with interfaces that face this subnetwork
+	NetRouters  []*RtrDev  // list of pointers to RtrDevs with interfaces that face this subnetwork
+	NetSwitches []*SwtchDev  // list of pointers to RtrDevs with interfaces that face this subnetwork
+	NetEndpts   []*EndPtDev   // list of pointers to RtrDevs with interfaces that face this subnetwork
 	NetState    *networkState // pointer to a block of information comprising the network 'state'
 }
 
@@ -1225,21 +1282,21 @@ func (ns *networkStruct) IsCongested(srcIntrfc, dstIntrfc *intrfcStruct) bool {
 // is delayed until all of the network device constructors have been called.
 func (ns *networkStruct) initNetworkStruct(nd *NetworkDesc) {
 	// in NetworkDesc a router is referred to through its string name
-	ns.NetRouters = make([]*routerDev, 0)
+	ns.NetRouters = make([]*RtrDev, 0)
 	for _, rtrName := range nd.Routers {
 		// use the router name from the desc representation to find the run-time pointer
 		// to the router and append to the network's list
 		ns.AddRouter(RouterDevByName[rtrName])
 	}
 
-	ns.NetEndpts = make([]*endptDev, 0)
+	ns.NetEndpts = make([]*EndPtDev, 0)
 	for _, EndptName := range nd.Endpts {
 		// use the router name from the desc representation to find the run-time pointer
 		// to the router and append to the network's list
 		ns.addEndpt(EndptDevByName[EndptName])
 	}
 
-	ns.NetSwitches = make([]*switchDev, 0)
+	ns.NetSwitches = make([]*SwtchDev, 0)
 	for _, SwitchName := range nd.Switches {
 		// use the router name from the desc representation to find the run-time pointer
 		// to the router and append to the network's list
@@ -1269,8 +1326,8 @@ func createNetworkStruct(nd *NetworkDesc) *networkStruct {
 
 	// initialize the Router lists, to be filled in by
 	// initNetworkStruct after the router constructors are called
-	ns.NetRouters = make([]*routerDev, 0)
-	ns.NetEndpts = make([]*endptDev, 0)
+	ns.NetRouters = make([]*RtrDev, 0)
+	ns.NetEndpts = make([]*EndPtDev, 0)
 
 	// make the state structure, will flesh it out from run-time configuration parameters
 	ns.NetState = createNetworkState(nd)
@@ -1361,7 +1418,7 @@ func (ns *networkStruct) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string
 }
 
 // AddRouter includes the router given as input parameter on the network list of routers that face it
-func (ns *networkStruct) AddRouter(newrtr *routerDev) {
+func (ns *networkStruct) AddRouter(newrtr *RtrDev) {
 	// skip if rtr already exists in network netRouters list
 	for _, rtr := range ns.NetRouters {
 		if rtr == newrtr || rtr.RouterName == newrtr.RouterName {
@@ -1372,7 +1429,7 @@ func (ns *networkStruct) AddRouter(newrtr *routerDev) {
 }
 
 // addEndpt includes the endpt given as input parameter on the network list of endpts that face it
-func (ns *networkStruct) addEndpt(newendpt *endptDev) {
+func (ns *networkStruct) addEndpt(newendpt *EndPtDev) {
 	// skip if endpt already exists in network netEndpts list
 	for _, endpt := range ns.NetEndpts {
 		if endpt == newendpt || endpt.EndptName == newendpt.EndptName {
@@ -1383,7 +1440,7 @@ func (ns *networkStruct) addEndpt(newendpt *endptDev) {
 }
 
 // AddSwitch includes the swtch given as input parameter on the network list of swtchs that face it
-func (ns *networkStruct) AddSwitch(newswtch *switchDev) {
+func (ns *networkStruct) AddSwitch(newswtch *SwtchDev) {
 	// skip if swtch already exists in network.NetSwitches list
 	for _, swtch := range ns.NetSwitches {
 		if swtch == newswtch || swtch.SwitchName == newswtch.SwitchName {
@@ -1407,8 +1464,8 @@ func (ns *networkStruct) PcktDrop() bool {
 	return ns.NetState.Drop
 }
 
-// a endptDev holds information about a endpt
-type endptDev struct {
+// a EndPtDev holds information about a endpt
+type EndPtDev struct {
 	EndptName       string   // unique name
 	EndptGroups     []string // list of groups to which endpt belongs
 	EndptModel      string   // model of CPU the endpt uses
@@ -1419,6 +1476,7 @@ type endptDev struct {
 	EndptID         int                       // unique integer id
 	HashID          uint32                    // unique id based on hash
 	EndptIntrfcs    []*intrfcStruct           // list of network interfaces embedded in the endpt
+	EndptNets       []*networkStruct          // list of networks that the configuration says endpoint is part of
 	EndptState      *endptState               // a struct holding endpt state
 }
 
@@ -1441,17 +1499,25 @@ type endptState struct {
 	Packets int
 
 	InterruptDelay float64
+	DevExecFuncMap map[string]string
 
 	BckgrndRate float64
 	BckgrndSrv  float64
 	BckgrndIdx  int
+	UserDefined any
+	DescParam map[string]string
+}
+
+//DevUserDefined returns whatever user placed in State record at construction
+func (endpt *EndPtDev) DevUserDefined() any {
+	return endpt.EndptState.UserDefined
 }
 
 // matchParam is for other paramObj objects a method for seeing whether
-// the device attribute matches the input.  'cept the endptDev is not declared
-// to have any such attributes, so this function (included to let endptDev be
-// a paramObj) returns false.  Included to allow endptDev to satisfy paramObj interface requirements
-func (endpt *endptDev) matchParam(attrbName, attrbValue string) bool {
+// the device attribute matches the input.  'cept the EndPtDev is not declared
+// to have any such attributes, so this function (included to let EndPtDev be
+// a paramObj) returns false.  Included to allow EndPtDev to satisfy paramObj interface requirements
+func (endpt *EndPtDev) matchParam(attrbName, attrbValue string) bool {
 	switch attrbName {
 	case "name":
 		return endpt.EndptName == attrbValue
@@ -1465,9 +1531,9 @@ func (endpt *endptDev) matchParam(attrbName, attrbValue string) bool {
 	return false
 }
 
-// setParam gives a value to a endptDev parameter.  The design allows only
+// setParam gives a value to a EndPtDev parameter.  The design allows only
 // the CPU model parameter to be set, which is allowed here
-func (endpt *endptDev) setParam(param string, value valueStruct) {
+func (endpt *EndPtDev) setParam(param string, value valueStruct) {
 	switch param {
 	case "trace":
 		endpt.EndptState.Trace = (value.intValue == 1)
@@ -1485,14 +1551,14 @@ func (endpt *endptDev) setParam(param string, value valueStruct) {
 	}
 }
 
-// paramObjName helps endptDev satisfy paramObj interface, returns the endpt's name
-func (endpt *endptDev) paramObjName() string {
+// paramObjName helps EndPtDev satisfy paramObj interface, returns the endpt's name
+func (endpt *EndPtDev) paramObjName() string {
 	return endpt.EndptName
 }
 
 // createEndptDev is a constructor, using information from the desc description of the endpt
-func createEndptDev(endptDesc *EndptDesc) *endptDev {
-	endpt := new(endptDev)
+func createEndptDev(endptDesc *EndptDesc) *EndPtDev {
+	endpt := new(EndPtDev)
 	endpt.EndptName = endptDesc.Name // unique name
 	endpt.EndptModel = endptDesc.Model
 	endpt.EndptCores = endptDesc.Cores
@@ -1506,17 +1572,8 @@ func createEndptDev(endptDesc *EndptDesc) *endptDev {
 	endpt.EndptAccelSched = make(map[string]*TaskScheduler)
 	endpt.EndptAccelModel = make(map[string]string)
 
-	var accelName string
 	accelCores := 1
-	for accelCode, accelModel := range endptDesc.Accel {
-		// if there is a "," split out the accelerator name and number of cores
-		if strings.Contains(accelCode, ",") {
-			pieces := strings.Split(accelCode, ",")
-			accelName = pieces[0]
-			accelCores, _ = strconv.Atoi(pieces[1])
-		} else {
-			accelName = accelCode
-		}
+	for accelName, accelModel := range endptDesc.Accel {
 		endpt.EndptAccelModel[accelName] = accelModel
 		endpt.EndptAccelSched[accelName] = CreateTaskScheduler(accelCores)
 	}
@@ -1535,6 +1592,24 @@ func createEndptState(endptDesc *EndptDesc) *endptState {
 	eps.Trace = false
 	eps.Forward = make(DFS)
 	eps.Rngstrm = rngstream.New(endptDesc.Name)
+	eps.DevExecFuncMap = make(map[string]string)
+
+	eps.DescParam = make(map[string]string)
+	for key, value := range endptDesc.Param {
+		eps.DescParam[key] = value
+	}
+
+	if len(endptDesc.Interfaces) > 0 {
+		for _, intrfc := range endptDesc.Interfaces {
+			for op, funcCode := range intrfc.IngressFunc {
+				eps.DevExecFuncMap[op] = funcCode				
+			}
+
+			for op, funcCode := range intrfc.EgressFunc {
+				eps.DevExecFuncMap[op] = funcCode				
+			}
+		}
+	}
 
 	// default, nothing happens in the background
 	eps.BckgrndRate = 0.0
@@ -1546,7 +1621,7 @@ func createEndptState(endptDesc *EndptDesc) *endptState {
 // initTaskScheduler calls CreateTaskScheduler to create
 // the logic for incorporating the impacts of parallel cores
 // on execution time
-func (endpt *endptDev) initTaskScheduler() {
+func (endpt *EndPtDev) initTaskScheduler() {
 	scheduler := CreateTaskScheduler(endpt.EndptCores)
 	endpt.EndptSched = scheduler
 	// remove if already present
@@ -1555,47 +1630,52 @@ func (endpt *endptDev) initTaskScheduler() {
 }
 
 // addIntrfc appends the input intrfcStruct to the list of interfaces embedded in the endpt.
-func (endpt *endptDev) addIntrfc(intrfc *intrfcStruct) {
+func (endpt *EndPtDev) addIntrfc(intrfc *intrfcStruct) {
 	endpt.EndptIntrfcs = append(endpt.EndptIntrfcs, intrfc)
 }
 
 // CPUModel returns the string type description of the CPU model running the endpt
-func (endpt *endptDev) CPUModel() string {
+func (endpt *EndPtDev) CPUModel() string {
 	return endpt.EndptModel
 }
 
 // DevName returns the endpt name, as part of the TopoDev interface
-func (endpt *endptDev) DevName() string {
+func (endpt *EndPtDev) DevName() string {
 	return endpt.EndptName
 }
 
 // DevName returns the endpt name, as part of the TopoDev interface
-func (endpt *endptDev) DevHashID() uint32 {
+func (endpt *EndPtDev) DevHashID() uint32 {
 	return endpt.HashID
 }
 
 // DevID returns the endpt integer id, as part of the TopoDev interface
-func (endpt *endptDev) DevID() int {
+func (endpt *EndPtDev) DevID() int {
 	return endpt.EndptID
 }
 
 // DevType returns the endpt's device type, as part of the TopoDev interface
-func (endpt *endptDev) DevType() DevCode {
+func (endpt *EndPtDev) DevType() DevCode {
 	return EndptCode
 }
 
 // DevModel returns the endpt's model, as part of the TopoDev interface
-func (endpt *endptDev) DevModel() string {
+func (endpt *EndPtDev) DevModel() string {
 	return endpt.EndptModel
 }
 
 // DevIntrfcs returns the endpt's list of interfaces, as part of the TopoDev interface
-func (endpt *endptDev) DevIntrfcs() []*intrfcStruct {
+func (endpt *EndPtDev) DevIntrfcs() []*intrfcStruct {
 	return endpt.EndptIntrfcs
 }
 
+// DevNets returns the endpt's list of possibl networks, as part of the TopoDev interface
+func (endpt *EndPtDev) DevNets() []*networkStruct {
+	return endpt.EndptNets
+}
+
 // DevAddIntrfc adds a new interface to the endpoint, as part of the TopoDev interface
-func (endpt *endptDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
+func (endpt *EndPtDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
 	// make sure interface is not already attached
 	for _, intrfc := range endpt.EndptIntrfcs {
 		if intrfc == newIntrfc {
@@ -1606,7 +1686,7 @@ func (endpt *endptDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
 }
 
 // DevRmIntrfc removes the identified interface from the endpoint, as part of the TopoDev interface
-func (endpt *endptDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
+func (endpt *EndPtDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
 	for idx, intrfc := range endpt.EndptIntrfcs {
 		if intrfc == rmIntrfc {
 			endpt.EndptIntrfcs = append(endpt.EndptIntrfcs[:idx], endpt.EndptIntrfcs[idx+1:]...)
@@ -1617,20 +1697,20 @@ func (endpt *endptDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
 }
 
 // DevState returns the endpt's state struct, as part of the TopoDev interface
-func (endpt *endptDev) DevState() any {
+func (endpt *EndPtDev) DevState() any {
 	return endpt.EndptState
 }
 
-func (endpt *endptDev) DevForward() DFS {
+func (endpt *EndPtDev) DevForward() DFS {
 	return endpt.EndptState.Forward
 }
 
 // devRng returns the endpt's rng pointer, as part of the TopoDev interface
-func (endpt *endptDev) DevRng() *rngstream.RngStream {
+func (endpt *EndPtDev) DevRng() *rngstream.RngStream {
 	return endpt.EndptState.Rngstrm
 }
 
-func (endpt *endptDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string) {
+func (endpt *EndPtDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string) {
 	if !endpt.EndptState.Trace {
 		return
 	}
@@ -1638,34 +1718,35 @@ func (endpt *endptDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string) 
 }
 
 // DevAddActive adds an active connection, as part of the TopoDev interface.  Not used for endpts, yet
-func (endpt *endptDev) DevAddActive(nme *NetworkMsg) {
+func (endpt *EndPtDev) DevAddActive(nme *NetworkMsg) {
 	endpt.EndptState.Active[nme.ConnectID] = nme.Rate
 }
 
 // DevRmActive removes an active connection, as part of the TopoDev interface.  Not used for endpts, yet
-func (endpt *endptDev) DevRmActive(connectID int) {
+func (endpt *EndPtDev) DevRmActive(connectID int) {
 	delete(endpt.EndptState.Active, connectID)
 }
 
 // DevDelay returns the state-dependent delay for passage through the device, as part of the TopoDev interface.
 // Not really applicable to endpt, so zero is returned
-func (endpt *endptDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
+func (endpt *EndPtDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
 	return 0.0
 }
 
-// The switchDev struct holds information describing a run-time representation of a switch
-type switchDev struct {
+// The SwtchDev struct holds information describing a run-time representation of a switch
+type SwtchDev struct {
 	SwitchName    string          // unique name
 	SwitchGroups  []string        // groups to which the switch may belong
 	SwitchModel   string          // model name, used to identify performance characteristics
 	SwitchID      int             // unique integer id, generated at model-load time
 	HashID        uint32          // unique id based on hash
 	SwitchIntrfcs []*intrfcStruct // list of network interfaces embedded in the switch
-	SwitchState   *switchState    // pointer to the switch's state struct
+	SwitchNets    []*networkStruct // list of networks the switch may connect in
+	SwitchState   *SwtchState    // pointer to the switch's state struct
 }
 
-// The switchState struct holds auxiliary information about the switch
-type switchState struct {
+// The SwtchState struct holds auxiliary information about the switch
+type SwtchState struct {
 	Rngstrm    *rngstream.RngStream // pointer to a random number generator
 	Trace      bool                 // switch for calling trace saving
 	Drop       bool                 // switch to allow dropping packets
@@ -1675,16 +1756,15 @@ type switchState struct {
 	Capacity   float64
 	Forward    DFS
 	Packets    int
-	DevExecOpTbl map[string]OpMethod
-	DevExecFuncTbl map[string]FuncMethod
-	DevExecOps map[string]bool
-    DevFuncEnabled map[string]TransitType
+	DevOpMap   map[string]string
     FuncEndService float64
+	DescParam map[string]string
+	UserDefined any
 }
 
 // createSwitchDev is a constructor, initializing a run-time representation of a switch from its desc description
-func createSwitchDev(switchDesc *SwitchDesc) *switchDev {
-	swtch := new(switchDev)
+func createSwitchDev(switchDesc *SwitchDesc) *SwtchDev {
+	swtch := new(SwtchDev)
 	swtch.SwitchName = switchDesc.Name
 	swtch.SwitchModel = switchDesc.Model
 	swtch.SwitchID = nxtID()
@@ -1695,8 +1775,8 @@ func createSwitchDev(switchDesc *SwitchDesc) *switchDev {
 }
 
 // createSwitchState constructs data structures for the switch's state
-func createSwitchState(switchDesc *SwitchDesc) *switchState {
-	ss := new(switchState)
+func createSwitchState(switchDesc *SwitchDesc) *SwtchState {
+	ss := new(SwtchState)
 	ss.Active = make(map[int]float64)
 	ss.Load = 0.0
 	ss.Packets = 0
@@ -1704,64 +1784,61 @@ func createSwitchState(switchDesc *SwitchDesc) *switchState {
 	ss.Drop = false
 	ss.Rngstrm = rngstream.New(switchDesc.Name)
 	ss.Forward = make(map[int]intrfcIDPair)
-	ss.DevExecOpTbl = make(map[string]OpMethod)
-	ss.DevExecFuncTbl = make(map[string]FuncMethod)
-    ss.DevExecOps = make(map[string]bool)
-    ss.DevFuncEnabled = make(map[string]TransitType)
 
-    // copy the mappings of functions to FuncMethods associated with switches of this model
-    funcNameList, present := devExecFuncList[switchDesc.Model] 
-    if present {
-        for _, funcName := range funcNameList {
-            funcOp, present0 :=  devExecFuncTbl[funcName]
-            if !present0 {
-                panic(fmt.Errorf("expected FuncMethod %s in device execution function table", funcName))
-            }
-            ss.DevExecFuncTbl[funcName] = funcOp
-        }
-    }
+	ss.DevOpMap = make(map[string]string)
 
-    opNameList, present := devExecOpList[switchDesc.Model] 
-    if present {
-        for _, opName := range opNameList {
-            ss.DevExecOps[opName] = true
-        }
-    }
+	ss.DescParam = make(map[string]string)
+	for key, value := range switchDesc.Param {
+		ss.DescParam[key] = value
+	}
+
+	if len(switchDesc.Interfaces) > 0 {
+		for _, intrfc := range switchDesc.Interfaces {
+			for op, funcCode := range intrfc.IngressFunc {
+				ss.DevOpMap[op] = funcCode				
+			}
+
+			for op, funcCode := range intrfc.EgressFunc {
+				ss.DevOpMap[op] = funcCode				
+			}
+		}
+	}
+
+	if len(switchDesc.DevOp) > 0 {
+		for op, funcCode := range switchDesc.DevOp {
+			ss.DevOpMap[op] = funcCode
+		}
+	}
+
 	return ss
 }
 
+//DevUserDefined returns whatever user placed in State record at construction
+func (swtch *SwtchDev) DevUserDefined() any {
+	return swtch.SwitchState.UserDefined
+}
+
 // DevForward returns the switch's forward table
-func (swtch *switchDev) DevForward() DFS {
+func (swtch *SwtchDev) DevForward() DFS {
 	return swtch.SwitchState.Forward
 }
 
 // addForward adds an ingress/egress pair to the switch's forwarding table for a flowID
-func (swtch *switchDev) addForward(flowID int, idp intrfcIDPair) {
+func (swtch *SwtchDev) addForward(flowID int, idp intrfcIDPair) {
 	swtch.SwitchState.Forward[flowID] = idp
 }
 
 // rmForward removes a flowID from the switch's forwarding table
-func (swtch *switchDev) rmForward(flowID int) {
+func (swtch *SwtchDev) rmForward(flowID int) {
 	delete(swtch.SwitchState.Forward, flowID)
 }
 
-func (swtch *switchDev) AddDevExecFunc(op string, opFunc FuncMethod) {
-	swtch.SwitchState.DevExecFuncTbl[op] = opFunc
-}
-
-func (swtch *switchDev) AddDevExecOp(op string, opFunc OpMethod) {
-	swtch.SwitchState.DevExecOps[op] = true
-	swtch.SwitchState.DevExecOpTbl[op] = opFunc
-}
-
-
-
 // matchParam is used to determine whether a run-time parameter description
-// should be applied to the switch. Its definition here helps switchDev satisfy
+// should be applied to the switch. Its definition here helps SwtchDev satisfy
 // the paramObj interface.  To apply or not to apply depends in part on whether the
 // attribute given matchParam as input matches what the switch has. 'model' is the
 // only attribute we use to match a switch
-func (swtch *switchDev) matchParam(attrbName, attrbValue string) bool {
+func (swtch *SwtchDev) matchParam(attrbName, attrbValue string) bool {
 	switch attrbName {
 	case "name":
 		return swtch.SwitchName == attrbValue
@@ -1775,9 +1852,9 @@ func (swtch *switchDev) matchParam(attrbName, attrbValue string) bool {
 	return false
 }
 
-// setParam gives a value to a switchDev parameter, to help satisfy the paramObj interface.
+// setParam gives a value to a SwtchDev parameter, to help satisfy the paramObj interface.
 // Parameters that can be altered on a switch are "model", "execTime", and "buffer"
-func (swtch *switchDev) setParam(param string, value valueStruct) {
+func (swtch *SwtchDev) setParam(param string, value valueStruct) {
 	switch param {
 	case "model":
 		swtch.SwitchModel = value.stringValue
@@ -1785,65 +1862,58 @@ func (swtch *switchDev) setParam(param string, value valueStruct) {
 		swtch.SwitchState.BufferSize = value.floatValue
 	case "trace":
 		swtch.SwitchState.Trace = value.boolValue
-    case "func":
-        pieces := strings.Split(value.stringValue,",")
-        funcName := pieces[0]
-        funcapp  := pieces[1]
-        var tt TransitType = All
-        if funcapp == "cross" {
-            tt = CrossTransit
-        }
-        if funcapp == "interior" {
-            tt = InteriorTransit
-        }
-        swtch.SwitchState.DevFuncEnabled[funcName] = tt
 	case "drop":
 		swtch.SwitchState.Drop = value.boolValue
 	}
 }
 
 // paramObjName returns the switch name, to help satisfy the paramObj interface.
-func (swtch *switchDev) paramObjName() string {
+func (swtch *SwtchDev) paramObjName() string {
 	return swtch.SwitchName
 }
 
 // addIntrfc appends the input intrfcStruct to the list of interfaces embedded in the switch.
-func (swtch *switchDev) addIntrfc(intrfc *intrfcStruct) {
+func (swtch *SwtchDev) addIntrfc(intrfc *intrfcStruct) {
 	swtch.SwitchIntrfcs = append(swtch.SwitchIntrfcs, intrfc)
 }
 
 // DevName returns the switch name, as part of the TopoDev interface
-func (swtch *switchDev) DevName() string {
+func (swtch *SwtchDev) DevName() string {
 	return swtch.SwitchName
 }
 
 // DevHashID returns a stable unique identifier based on hashes of names
-func (swtch *switchDev) DevHashID () uint32 {
+func (swtch *SwtchDev) DevHashID () uint32 {
 	return swtch.HashID
 }
 
 // DevID returns the switch integer id, as part of the TopoDev interface
-func (swtch *switchDev) DevID() int {
+func (swtch *SwtchDev) DevID() int {
 	return swtch.SwitchID
 }
 
 // DevType returns the switch's device type, as part of the TopoDev interface
-func (swtch *switchDev) DevType() DevCode {
+func (swtch *SwtchDev) DevType() DevCode {
 	return SwitchCode
 }
 
 // DevModel returns the endpt's model, as part of the TopoDev interface
-func (swtch *switchDev) DevModel() string {
+func (swtch *SwtchDev) DevModel() string {
 	return swtch.SwitchModel
 }
 
 // DevIntrfcs returns the switch's list of interfaces, as part of the TopoDev interface
-func (swtch *switchDev) DevIntrfcs() []*intrfcStruct {
+func (swtch *SwtchDev) DevIntrfcs() []*intrfcStruct {
 	return swtch.SwitchIntrfcs
 }
 
+// DevNets returns the switch's list of networks it may join, as part of the TopoDev interface
+func (swtch *SwtchDev) DevNets() []*networkStruct {
+	return swtch.SwitchNets
+}
+
 // DevAddIntrfc adds a new interface to the switch, as part of the TopoDev interface
-func (swtch *switchDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
+func (swtch *SwtchDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
 	// make sure interface is not already attached
 	for _, intrfc := range swtch.SwitchIntrfcs {
 		if intrfc == newIntrfc {
@@ -1854,7 +1924,7 @@ func (swtch *switchDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
 }
 
 // DevRmIntrfc removes the identified interface from the switch, as part of the TopoDev interface
-func (swtch *switchDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
+func (swtch *SwtchDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
 	for idx, intrfc := range swtch.SwitchIntrfcs {
 		if intrfc == rmIntrfc {
 			swtch.SwitchIntrfcs = append(swtch.SwitchIntrfcs[:idx], swtch.SwitchIntrfcs[idx+1:]...)
@@ -1865,86 +1935,67 @@ func (swtch *switchDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
 }
 
 // DevState returns the switch's state struct, as part of the TopoDev interface
-func (swtch *switchDev) DevState() any {
+func (swtch *SwtchDev) DevState() any {
 	return swtch.SwitchState
 }
 
 // DevRng returns the switch's rng pointer, as part of the TopoDev interface
-func (swtch *switchDev) DevRng() *rngstream.RngStream {
+func (swtch *SwtchDev) DevRng() *rngstream.RngStream {
 	return swtch.SwitchState.Rngstrm
 }
 
 // DevAddActive adds a connection id to the list of active connections through the switch, 
 // as part of the TopoDev interface
-func (swtch *switchDev) DevAddActive(nme *NetworkMsg) {
+func (swtch *SwtchDev) DevAddActive(nme *NetworkMsg) {
 	swtch.SwitchState.Active[nme.ConnectID] = nme.Rate
 }
 
 // devRmActive removes a connection id to the list of active connections through the switch, as part of the TopoDev interface
-func (swtch *switchDev) DevRmActive(connectID int) {
+func (swtch *SwtchDev) DevRmActive(connectID int) {
 	delete(swtch.SwitchState.Active, connectID)
 }
 
 // devDelay returns the state-dependent delay for passage through the switch, as part of the TopoDev interface.
-func (swtch *switchDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
+func (swtch *SwtchDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
 
     // get the switching delay, independent of any functions.
     // Look for op code in message to over-ride default
     switchOp := DefaultSwitchOp
     if len(msg.MetaData) > 0 {
         for metaKey := range msg.MetaData {
-            _, present := swtch.SwitchState.DevExecOps[metaKey]
+            _, present := swtch.SwitchState.DevOpMap[metaKey]
             if present {
-                switchOp = metaKey
+                switchOp = msg.MetaData[metaKey]
                 break
             }
         }   
     }
-    opDelay := DelayThruDevice(swtch.SwitchModel, switchOp, msg.MsgLen, true) 
-
-    // the overall delay may depend also on some function whose cost
-    // may depend on the message length, and which may use hardware
-    // that has to be queued.  See if this device model has such functions
-    // and if the message meta data is citing it
-    funcDelay := 0.0
-    if len(swtch.SwitchState.DevExecFuncTbl) > 0 && len(msg.MetaData) > 0 {
-        // yes, so look up the function to call
-        for metaKey := range msg.MetaData {
-            funcHndl, present := swtch.SwitchState.DevExecFuncTbl[metaKey]
-            if present {
-                // the message transit type needs to align with what the switch is configured for
-                allowed := swtch.SwitchState.DevFuncEnabled[metaKey] 
-                if allowed == All || allowed == transit {
-                    funcDelay = funcHndl(swtch, metaKey, msg, now)
-                } 
-                break
-            } 
-        }   
-    }
-    return opDelay + funcDelay
+    opDelay := DelayThruDevice(swtch, swtch.SwitchModel, switchOp, msg, true, now) 
+    return opDelay
 }
 
 // LogNetEvent satisfies TopoDev interface
-func (swtch *switchDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string) {
+func (swtch *SwtchDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string) {
 	if !swtch.SwitchState.Trace {
 		return
 	}
 	AddNetTrace(devTraceMgr, time, nm, swtch.SwitchID, op)
 }
 
-// The routerDev struct holds information describing a run-time representation of a router
-type routerDev struct {
+// The RtrDev struct holds information describing a run-time representation of a router
+type RtrDev struct {
 	RouterName    string          // unique name
 	RouterGroups  []string        // list of groups to which the router belongs
 	RouterModel   string          // attribute used to identify router performance characteristics
 	RouterID      int             // unique integer id assigned at model-load time
 	HashID        uint32          // unique id based on hash
 	RouterIntrfcs []*intrfcStruct // list of interfaces embedded in the router
-	RouterState   *routerState    // pointer to the struct of the routers auxiliary state
+	RouterNets    []*networkStruct // list of networks router may connect in
+	RouterState   *RtrState    // pointer to the struct of the routers auxiliary state
 }
 
-// The routerState type describes auxiliary information about the router
-type routerState struct {
+// The RtrState type describes auxiliary information about the router
+type RtrState struct {
 	Rngstrm *rngstream.RngStream // pointer to a random number generator
 	Trace   bool                 // switch for calling trace saving
 	Drop    bool                 // switch to allow dropping packets
@@ -1953,16 +2004,17 @@ type routerState struct {
 	Buffer  float64
 	Forward map[int]intrfcIDPair
 	Packets int
-	DevExecOpTbl map[string]OpMethod
-	DevExecFuncTbl map[string]FuncMethod
-    DevFuncEnabled map[string]TransitType
-	DevExecOps map[string]bool
+	DescParam    map[string]string
+
+	DevOpMap   map[string]string
+
     FuncEndService float64
+	UserDefined  any
 }
 
 // createRouterDev is a constructor, initializing a run-time representation of a router from its desc representation
-func createRouterDev(routerDesc *RouterDesc) *routerDev {
-	router := new(routerDev)
+func createRouterDev(routerDesc *RouterDesc) *RtrDev {
+	router := new(RtrDev)
 	router.RouterName = routerDesc.Name
 	router.RouterModel = routerDesc.Model
 	router.RouterID = nxtID()
@@ -1973,8 +2025,8 @@ func createRouterDev(routerDesc *RouterDesc) *routerDev {
 }
 
 // createRouterState is a constructor, initializing the State dictionary for a router
-func createRouterState(routerDesc *RouterDesc) *routerState {
-	rs := new(routerState)
+func createRouterState(routerDesc *RouterDesc) *RtrState {
+	rs := new(RtrState)
 	rs.Active = make(map[int]float64)
 	rs.Load = 0.0
 	rs.Buffer = math.MaxFloat64 / 2.0
@@ -1983,62 +2035,62 @@ func createRouterState(routerDesc *RouterDesc) *routerState {
 	rs.Drop = false
 	rs.Rngstrm = rngstream.New(routerDesc.Name)
 	rs.Forward = make(map[int]intrfcIDPair)
-	rs.DevExecOpTbl = make(map[string]OpMethod)
-	rs.DevExecFuncTbl = make(map[string]FuncMethod)
-    rs.DevExecOps = make(map[string]bool)
-    rs.DevFuncEnabled = make(map[string]TransitType)
 
-    // copy the mappings of functions to FuncMethods associated with routers of this model
-    funcNameList, present := devExecFuncList[routerDesc.Model] 
-    if present {
-        for _, funcName := range funcNameList {
-            funcOp, present0 :=  devExecFuncTbl[funcName]
-            if !present0 {
-                panic(fmt.Errorf("expected FuncMethod %s in device execution op table", funcName))
-            }
-            rs.DevExecFuncTbl[funcName] = funcOp
-        }
-    }
+	rs.DevOpMap = make(map[string]string)
 
-    opNameList, present := devExecOpList[routerDesc.Model] 
-    if present {
-        for _, opName := range opNameList {
-            rs.DevExecOps[opName] = true
-        }
-    }
+	rs.DescParam = make(map[string]string)
+	for key, value := range routerDesc.Param {
+		rs.DescParam[key] = value
+	}
+
+	if len(routerDesc.Interfaces) > 0 {
+		for _, intrfc := range routerDesc.Interfaces {
+			for op, funcCode := range intrfc.IngressFunc {
+				rs.DevOpMap[op] = funcCode				
+			}
+
+			for op, funcCode := range intrfc.EgressFunc {
+				rs.DevOpMap[op] = funcCode				
+			}
+		}
+	}
+
+	if len(routerDesc.DevOp) > 0 {
+		for op, funcCode := range routerDesc.DevOp {
+			rs.DevOpMap[op] = funcCode
+		}
+	}
 	return rs
 }
 
+
+//DevUserDefined returns whatever user placed in State record at construction
+func (rtr *RtrDev) DevUserDefined() any {
+	return rtr.RouterState.UserDefined
+}
+
+
 // DevForward returns the router's forwarding table
-func (router *routerDev) DevForward() DFS {
+func (router *RtrDev) DevForward() DFS {
 	return router.RouterState.Forward
 }
 
 // addForward adds an flowID entry to the router's forwarding table
-func (router *routerDev) addForward(flowID int, idp intrfcIDPair) {
+func (router *RtrDev) addForward(flowID int, idp intrfcIDPair) {
 	router.RouterState.Forward[flowID] = idp
 }
 
 // rmForward removes a flowID from the router's forwarding table
-func (router *routerDev) rmForward(flowID int) {
+func (router *RtrDev) rmForward(flowID int) {
 	delete(router.RouterState.Forward, flowID)
 }
 
-func (router *routerDev) AddDevExecFunc(op string, opFunc FuncMethod) {
-	router.RouterState.DevExecFuncTbl[op] = opFunc
-}
-
-func (router *routerDev) AddDevExecOp(op string, opFunc OpMethod) {
-    router.RouterState.DevExecOps[op] = true
-	router.RouterState.DevExecOpTbl[op] = opFunc
-}
-
 // matchParam is used to determine whether a run-time parameter description
-// should be applied to the router. Its definition here helps switchDev satisfy
+// should be applied to the router. Its definition here helps SwtchDev satisfy
 // the paramObj interface.  To apply or not to apply depends in part on whether the
 // attribute given matchParam as input matches what the router has. 'model' is the
 // only attribute we use to match a router
-func (router *routerDev) matchParam(attrbName, attrbValue string) bool {
+func (router *RtrDev) matchParam(attrbName, attrbValue string) bool {
 	switch attrbName {
 	case "name":
 		return router.RouterName == attrbValue
@@ -2052,9 +2104,9 @@ func (router *routerDev) matchParam(attrbName, attrbValue string) bool {
 	return false
 }
 
-// setParam gives a value to a routerDev parameter, to help satisfy the paramObj interface.
+// setParam gives a value to a RtrDev parameter, to help satisfy the paramObj interface.
 // Parameters that can be altered on a router are "model", "execTime", and "buffer"
-func (router *routerDev) setParam(param string, value valueStruct) {
+func (router *RtrDev) setParam(param string, value valueStruct) {
 	switch param {
 	case "model":
 		router.RouterModel = value.stringValue
@@ -2062,66 +2114,58 @@ func (router *routerDev) setParam(param string, value valueStruct) {
 		router.RouterState.Buffer = value.floatValue
 	case "trace":
 		router.RouterState.Trace = value.boolValue
-    case "func":
-        pieces := strings.Split(value.stringValue,",")
-        funcName := pieces[0]
-        funcapp  := pieces[1]
-
-        var tt TransitType = All
-        if funcapp == "cross" {
-            tt = CrossTransit
-        }
-        if funcapp == "interior" {
-            tt = InteriorTransit
-        }
-        router.RouterState.DevFuncEnabled[funcName] = tt
 	case "drop":
 		router.RouterState.Drop = value.boolValue
 	}
 }
 
 // paramObjName returns the router name, to help satisfy the paramObj interface.
-func (router *routerDev) paramObjName() string {
+func (router *RtrDev) paramObjName() string {
 	return router.RouterName
 }
 
 // addIntrfc appends the input intrfcStruct to the list of interfaces embedded in the router.
-func (router *routerDev) addIntrfc(intrfc *intrfcStruct) {
+func (router *RtrDev) addIntrfc(intrfc *intrfcStruct) {
 	router.RouterIntrfcs = append(router.RouterIntrfcs, intrfc)
 }
 
 // DevName returns the router name, as part of the TopoDev interface
-func (router *routerDev) DevName() string {
+func (router *RtrDev) DevName() string {
 	return router.RouterName
 }
 
 // DevHashID returns a unique stable identifier based on hashes of names
-func (router *routerDev) DevHashID() uint32 {
+func (router *RtrDev) DevHashID() uint32 {
 	return router.HashID
 }
 
 // DevID returns the switch integer id, as part of the TopoDev interface
-func (router *routerDev) DevID() int {
+func (router *RtrDev) DevID() int {
 	return router.RouterID
 }
 
 // DevType returns the router's device type, as part of the TopoDev interface
-func (router *routerDev) DevType() DevCode {
+func (router *RtrDev) DevType() DevCode {
 	return RouterCode
 }
 
 // DevModel returns the endpt's model, as part of the TopoDev interface
-func (router *routerDev) DevModel() string {
+func (router *RtrDev) DevModel() string {
 	return router.RouterModel
 }
 
 // DevIntrfcs returns the routers's list of interfaces, as part of the TopoDev interface
-func (router *routerDev) DevIntrfcs() []*intrfcStruct {
+func (router *RtrDev) DevIntrfcs() []*intrfcStruct {
 	return router.RouterIntrfcs
 }
 
+// DevNets returns the routers's list of networks it may join, as part of the TopoDev interface
+func (router *RtrDev) DevNets() []*networkStruct {
+	return router.RouterNets
+}
+
 // DevAddIntrfc adds a new interface to the router, as part of the TopoDev interface
-func (router *routerDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
+func (router *RtrDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
 	// make sure interface is not already attached
 	for _, intrfc := range router.RouterIntrfcs {
 		if intrfc == newIntrfc {
@@ -2132,7 +2176,7 @@ func (router *routerDev) DevAddIntrfc(newIntrfc *intrfcStruct) {
 }
 
 // DevRmIntrfc removes the identified interface from the router, as part of the TopoDev interface
-func (router *routerDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
+func (router *RtrDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
 	for idx, intrfc := range router.RouterIntrfcs {
 		if intrfc == rmIntrfc {
 			router.RouterIntrfcs = append(router.RouterIntrfcs[:idx], router.RouterIntrfcs[idx+1:]...)
@@ -2143,17 +2187,17 @@ func (router *routerDev) DevRmIntrfc(rmIntrfc *intrfcStruct) bool {
 }
 
 // DevState returns the routers's state struct, as part of the TopoDev interface
-func (router *routerDev) DevState() any {
+func (router *RtrDev) DevState() any {
 	return router.RouterState
 }
 
 // DevRng returns a pointer to the routers's rng struct, as part of the TopoDev interface
-func (router *routerDev) DevRng() *rngstream.RngStream {
+func (router *RtrDev) DevRng() *rngstream.RngStream {
 	return router.RouterState.Rngstrm
 }
 
 // LogNetEvent includes a network trace report
-func (router *routerDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string) {
+func (router *RtrDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string) {
 	if !router.RouterState.Trace {
 		return
 	}
@@ -2161,49 +2205,30 @@ func (router *routerDev) LogNetEvent(time vrtime.Time, nm *NetworkMsg, op string
 }
 
 // DevAddActive includes a connectID as part of what is active at the device, as part of the TopoDev interface
-func (router *routerDev) DevAddActive(nme *NetworkMsg) {
+func (router *RtrDev) DevAddActive(nme *NetworkMsg) {
 	router.RouterState.Active[nme.ConnectID] = nme.Rate
 }
 
 // DevRmActive removes a connectID as part of what is active at the device, as part of the TopoDev interface
-func (router *routerDev) DevRmActive(connectID int) {
+func (router *RtrDev) DevRmActive(connectID int) {
 	delete(router.RouterState.Active, connectID)
 }
 
-func (router *routerDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
+func (router *RtrDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
     // get the routing delay, independent of any functions.
     // Look for op code in message to over-ride default
     routeOp := DefaultRouterOp
     if len(msg.MetaData) > 0 {
         for metaKey := range msg.MetaData {
-            _, present := router.RouterState.DevExecOps[metaKey]
+            _, present := router.RouterState.DevOpMap[metaKey]
             if present {
-                routeOp = metaKey
+                routeOp = msg.MetaData[metaKey]
                 break
             }
         }   
     }
-    opDelay := DelayThruDevice(router.RouterModel, routeOp, msg.MsgLen, true) 
-
-    // the overall delay may depend also on some function whose cost
-    // may depend on the message length, and which may use hardware
-    // that has to be queued.  See if this device model has such functions
-    // and if the message meta data is citing it
-    funcDelay := 0.0
-    if len(router.RouterState.DevExecFuncTbl) > 0 && len(msg.MetaData) > 0 {
-        // yes, so look up the function to call
-        for metaKey := range msg.MetaData {
-            funcHndl, present := router.RouterState.DevExecFuncTbl[metaKey]
-            if present {
-                allowed := router.RouterState.DevFuncEnabled[metaKey] 
-                if allowed == All || allowed == transit {
-                    funcDelay = funcHndl(router, metaKey, msg, now)
-                } 
-            }
-            break
-        }   
-    }
-    return opDelay + funcDelay
+    opDelay := DelayThruDevice(router, router.RouterModel, routeOp, msg, true, now) 
+    return opDelay
 }
 
 // The intrfcsToDev struct describes a connection to a device.  Used in route descriptions
@@ -2247,8 +2272,8 @@ type NetworkMsg struct {
 	Msg            any            // message being carried.
 	intrfcArr      float64
 	StrmPckt       bool
-	prevIntrfcID   int			// ID of interface through which message last passed
-	prevIntrfcSend float64		// time at which message left previous interface
+	PrevIntrfcID   int			// ID of interface through which message last passed
+	PrevIntrfcSend float64		// time at which message left previous interface
 }
 
 // carriesPckt returns a boolean indicating whether the message is a packet (verses flow)
@@ -2295,18 +2320,16 @@ func transitDelay(nm *NetworkMsg) (float64, *networkStruct) {
 	// recover the interfaces themselves and the network between them, if any
 	srcIntrfc, dstIntrfc, net := currentIntrfcs(nm)
 
-	if (srcIntrfc.Cable != nil && dstIntrfc.Cable == nil) ||
-		(srcIntrfc.Cable == nil && dstIntrfc.Cable != nil) {
-		panic("cabled interface confusion")
-	}
-
-	if srcIntrfc.Cable == nil {
-		// delay is through network (baseline)
+	// delay depends on source interface mode
+	if srcIntrfc.Mode == NetworkedMode {
 		delay = net.NetLatency(nm)
-	} else {
+	} else if srcIntrfc.Mode == DirectedMode {
 		// delay is across a pt-to-pt line
 		delay = Pt2ptLatency(srcIntrfc, dstIntrfc)
+    } else {
+		delay = 0.0
 	}
+	
 	return delay, net
 }
 
@@ -2361,7 +2384,7 @@ func schedNxtMsgToIntrfc(evtMgr *evtm.EventManager, intrfcQ *intrfcQStruct) {
 
 		nxtMsg := intrfcQ.msgQueue[0].nm
 		serviceTime := computeServiceTime(nxtMsg.MsgLen, intrfcQ.intrfc.State.Bndwdth)
-		advanced, qDelay := intrfcQ.strmQ.queueingDelay(currentTime, nxtMsg.intrfcArr, serviceTime, nxtMsg.prevIntrfcID)
+		advanced, qDelay := intrfcQ.strmQ.queueingDelay(currentTime, nxtMsg.intrfcArr, serviceTime, nxtMsg.PrevIntrfcID)
 
 		msrArrivals = false
 
@@ -2414,7 +2437,7 @@ func exitEgressIntrfc(evtMgr *evtm.EventManager, egressIntrfc any, data any) any
 	net.LogNetEvent(vtDepartTime, nm, "enter")
 
 	// remember that we passed through this interface
-	nm.prevIntrfcID = intrfc.Number
+	nm.PrevIntrfcID = intrfc.Number
 
 	// pass time of last message from this interface to the destination,
 	// as this will be used at next interface for constructing
@@ -2438,13 +2461,11 @@ func enterIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) a
 	intrfc := ingressIntrfc.(*intrfcStruct)
 
 	// cast data argument to network message
-	//nm := msg.(NetworkMsg)
 	nm := msg.(*NetworkMsg)
 
 	nowInSecs := evtMgr.CurrentSeconds()
 
 	// record arrival
-	//intrfc.addTrace("enterIngressIntrfc", &nm, nowInSecs)
 	intrfc.addTrace("enterIngressIntrfc", nm, nowInSecs)
 
 	AddIntrfcTrace(devTraceMgr, evtMgr.CurrentTime(), nm.ExecID, nm.MsgID,
@@ -2453,9 +2474,6 @@ func enterIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) a
 	// note the addition of a network message to the ingress queue.
 	// This will cause any scheduling that is needed for passing to
 	// the exit step of the ingress interface
-	//newMsg := new(NetworkMsg)
-	//*(newMsg) = nm
-	//intrfc.State.IngressIntrfcQ.addNetworkMsg(evtMgr, newMsg)
 	intrfc.State.IngressIntrfcQ.addNetworkMsg(evtMgr, nm)
 	return nil
 }
@@ -2488,7 +2506,7 @@ func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) 
 	nm := msg.(*NetworkMsg)
 
 	// remember that we last passed through this interface
-	nm.prevIntrfcID = intrfc.Number
+	nm.PrevIntrfcID = intrfc.Number
 
 	intrfc.LogNetEvent(evtMgr.CurrentTime(), nm, "enter")
 	intrfc.PrmDev.LogNetEvent(evtMgr.CurrentTime(), nm, "enter")
@@ -2545,7 +2563,6 @@ func arriveIngressIntrfc(evtMgr *evtm.EventManager, ingressIntrfc any, msg any) 
     vs := vrtime.SecondsToTime(delay)
 	vs.Priority = int64(intrfc.Device.DevRng().RandInt(1, 1000000))
 
-	//evtMgr.Schedule(nxtIntrfc, nmbody, enterEgressIntrfc, vs)
 	evtMgr.Schedule(nxtIntrfc, nm, enterEgressIntrfc, vs)
 	return nil
 }
@@ -2562,6 +2579,7 @@ func enterIntrfcService(evtMgr *evtm.EventManager, context any, data any) any {
 	ingress := iqs.ingress
 	intrfc := iqs.intrfc
 	msgID := data.(int)
+	now := evtMgr.CurrentSeconds()
 
 	if iqs.ingress {
 		iqs.intrfc.State.IngressTransit = true
@@ -2588,6 +2606,77 @@ func enterIntrfcService(evtMgr *evtm.EventManager, context any, data any) any {
 	msgLenMbits := float64(8*nm.MsgLen) / 1e6
 	latency := roundFloat(msgLenMbits/intrfc.State.Bndwdth, rdigits)
 
+    // if there is a match of the message meta data and a code for the ingress side of the interface
+    // add the additional delay (and call function to modify message)
+    //
+    funcDict := make(map[string]string)
+    if ingress && len(intrfc.IngressFunc) > 0 && len(nm.MetaData) > 0 {
+        funcDict = intrfc.IngressFunc
+    } 
+
+    if !ingress && len(intrfc.EgressFunc) > 0 && len(nm.MetaData) > 0 {
+        funcDict = intrfc.EgressFunc
+    } 
+
+    if len(funcDict) > 0 {
+        devType := intrfc.DevType
+        model := ""
+
+		topo_dev := intrfc.Device	
+        if devType == SwitchCode {
+            dev := intrfc.Device.(*SwtchDev)
+            model = dev.SwitchModel
+        } else if devType == RouterCode {
+            dev := intrfc.Device.(*RtrDev)
+            model = dev.RouterModel
+        }
+
+        for metaKey := range nm.MetaData {
+            op, present := funcDict[metaKey] 
+
+            if !present {
+                _, present = funcDict["*"]
+            } 
+
+            if present {
+                tbl, here := devOpExecTimeTbl[op][model]
+                if !here || len(tbl) == 0 {
+                    panic(fmt.Errorf("intrfc op timing requested for unknown model %s executing op %s", model, op))
+                }
+                intrfcOpExecTime := devOpTimeFromTbl(tbl, op, model, nm.MsgLen)
+                if ingress && now < intrfc.State.IngressOpEndService {
+                    latency += intrfc.State.IngressOpEndService-now
+                    intrfc.State.IngressOpEndService += intrfcOpExecTime
+                } else if ingress {
+                    intrfc.State.IngressOpEndService = now + intrfcOpExecTime
+				}
+
+                if !ingress && now < intrfc.State.EgressOpEndService {
+                    latency += intrfc.State.EgressOpEndService-now
+                    intrfc.State.EgressOpEndService += intrfcOpExecTime
+                } else if !ingress {
+                    intrfc.State.EgressOpEndService = now + intrfcOpExecTime
+				}
+
+                latency += intrfcOpExecTime
+
+				ad   := argDesc {model: intrfc.Device.DevModel(), op: op}
+				adwc := argDesc {model: "*", op: op}
+
+                // call a function to call associated with this op, if present 
+				funcHndlr, presentf   := IntrfcOpMethodMap[ad] 
+				funcHndlr2, presentwc := IntrfcOpMethodMap[adwc] 
+
+				if presentf {
+					latency = funcHndlr(topo_dev, intrfc.Name, nm, now, latency)
+				} else if presentwc {
+					latency = funcHndlr2(topo_dev, intrfc.Name, nm, now, latency)
+				}
+                break
+            }
+        }   
+    }
+        
 	// schedule the message delivery on the 'other side' of the interface.
 	// The event handler to schedule depends on whether the passage is egress or ingress
 	if ingress {
@@ -2675,56 +2764,74 @@ func FindFrameSize(frameID int, rt *[]intrfcsToDev) int {
 	return frameSize
 }
 
-func DelayThruDevice(model, op string, msgLen int, includesBW bool) float64 {
-	_, present := devExecTimeTbl[op]
+func DelayThruDevice(device TopoDev, model, op string, msg *NetworkMsg, includesBW bool, now float64) float64 {
+	_, present := devOpExecTimeTbl[op]
 	if !present {
 		panic(fmt.Errorf("dev op timing requested for unknown op %v on model %s", op, model))
 	}
 
-	tbl, here := devExecTimeTbl[op][model]
+	tbl, here := devOpExecTimeTbl[op][model]
 	if !here || len(tbl) == 0 {
 		panic(fmt.Errorf("dev op timing requested for unknown model %s executing op %s", model, op))
 	}
+	msgLen := msg.MsgLen
 	x := devOpTimeFromTbl(tbl, op, model, msgLen)
 
-    // if we aren't considering bandwidth just return the computed time 
-    if !includesBW {
-        return x
-    }
-
-	// b1, b2 = Bndwdth
-	// x = ExecTime
-	// p = Packet length of measurement
-	// t = time through device, exclusive of interface transfer
-	//
-	//   b (Mbits/sec) * (1e6 bits/Mbit) * (byte/8 bits)  = (b*1e6 /8) bytes/usec
-	//    so d = 8/(b*1e6) usec/byte
-	//
-	//  x = p*(d1+d2) + t
-	//
-	//  t = x- (p*(d1+d2))
-	opDesc := tbl[len(tbl)/2]
-	b := opDesc.bndwdth
-	if !(b > 0.0) {
-		if op == "route" {
-			b = DefaultFloat["Router-bndwdth"]
-		} else {
-			b = DefaultFloat["Switch-bndwdth"]
+	if includesBW {
+		// b1, b2 = Bndwdth
+		// x = ExecTime
+		// p = Packet length of measurement
+		// t = time through device, exclusive of interface transfer
+		//
+		//   b (Mbits/sec) * (1e6 bits/Mbit) * (byte/8 bits)  = (b*1e6 /8) bytes/usec
+		//    so d = 8/(b*1e6) usec/byte
+		//
+		//  x = p*(d1+d2) + t
+		//
+		//  t = x- (p*(d1+d2))
+		opDesc := tbl[len(tbl)/2]
+		b := opDesc.bndwdth
+		if !(b > 0.0) {
+			if op == "route" {
+				b = DefaultFloat["Router-bndwdth"]
+			} else {
+				b = DefaultFloat["Switch-bndwdth"]
+			}
 		}
-	}
-	d := 8.0 / (b * 1e6)
-	p := float64(msgLen)
+		d := 8.0 / (b * 1e6)
+		p := float64(msgLen)
 
-	// remember that units here are microseconds, and the simulator is working at seconds
-	return math.Max((x - 2*p*d), 0.0)
+		// remember that units here are microseconds, and the simulator is working at seconds
+		x = math.Max((x - 2*p*d), 0.0)
+	}
+	// if model and op are in op function execution table call it
+	ad   := argDesc{ model: model, op: op }	
+	adwc := argDesc{ model: "*", op: op }	
+
+	funcHndlr, funcPresent := DevOpMethodMap[ad]
+	funcHndlr2, funcWCPresent := DevOpMethodMap[adwc]
+
+	if funcPresent {
+		return funcHndlr(device, msg, now, x)
+	} 
+
+	if funcWCPresent {
+		return funcHndlr2(device, msg, now, x)
+	} 
+	return x
 }
 
 var devExecTimeCache = make(map[string]map[string]map[int]float64)
 
-func devOpTimeFromTbl(tbl []opTimeDesc, op, model string, msgLen int) float64 {
+func devOpTimeFromTbl(tbl []OpExecDesc, op, model string, msgLen int) float64 {
 	// get the parameters needed for the func execution time lookup
 	if isNOP(op) {
 		return 0.0
+	}
+
+	ad := argDesc{ model: model, op: op }
+	if fixedCosts[ad] {
+		return tbl[0].execTime
 	}
 
 	// check cache
@@ -2749,7 +2856,6 @@ func devOpTimeFromTbl(tbl []opTimeDesc, op, model string, msgLen int) float64 {
 		pls = append(pls, pl.pcktLen)
 	}
 	sort.Ints(pls)
-
 	if msgLen == 0 {
 		value := tbl[0].execTime
 		devExecTimeCache[op][model][0] = value
@@ -2854,5 +2960,37 @@ func hashIntrfcID(intrfc *intrfcStruct) uint32 {
 		h32a.Write([]byte(HashSeed))
 	}
 	return h32a.Sum32()	
+}
+
+func spanningRtr(net1Name, net2Name string) (int, error) {
+	net1 := NetworkByName[net1Name]
+	net2 := NetworkByName[net2Name]
+	net1ID := net1.Number
+	net2ID := net2.Number
+
+    n1rtrs := make([]int,0)
+	for _, rtr := range net1.NetRouters {
+		for _, intrfc := range rtr.RouterIntrfcs {
+			if intrfc.Faces.Number == net2ID {
+				n1rtrs = append(n1rtrs, rtr.RouterID)
+			}
+		}
+	}
+
+    n2rtrs := make([]int,0)
+	for _, rtr := range net2.NetRouters {
+		for _, intrfc := range rtr.RouterIntrfcs {
+			if intrfc.Faces.Number == net1ID {
+				n2rtrs = append(n2rtrs, rtr.RouterID)
+			}
+		}
+	}
+	// looking for a router in both lists
+	for _, rtrID := range n1rtrs {
+		if slices.Contains(n2rtrs, rtrID) {
+			return rtrID, nil
+		}
+	}
+	return 0, fmt.Errorf("Failed to find router between networks %s and %s\n", net1Name, net2Name)
 }
 

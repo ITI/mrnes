@@ -411,7 +411,7 @@ func BuildFlow(flowID int, route *[]intrfcsToDev) float64 {
 		// if the interface connection is a cable include the interface latency,
 		// otherwise view the network step like an interface where
 		// queueing occurs
-		if egressIntrfc.Cable != nil {
+		if len(egressIntrfc.Direct)  > 0 {
 			latencyConsts += egressIntrfc.State.Latency
 		} else {
 			latencyConsts += egressIntrfc.Faces.NetState.Latency
@@ -440,11 +440,11 @@ func BuildFlow(flowID int, route *[]intrfcsToDev) float64 {
 
 				// remember the connection from ingress to egress interface in the device (router or switch)
 				if dev.DevType() == RouterCode {
-					rtr := dev.(*routerDev)
+					rtr := dev.(*RtrDev)
 					rtr.addForward(flowID, ip)
 
 				} else if dev.DevType() == SwitchCode {
-					swtch := dev.(*switchDev)
+					swtch := dev.(*SwtchDev)
 					swtch.addForward(flowID, ip)
 				}
 			}
@@ -498,10 +498,10 @@ func (np *NetworkPortal) RmFlow(evtMgr *evtm.EventManager, rmflowID int,
 			// remove the flow from the device's forward maps
 			switch egressIntrfc.DevType {
 			case RouterCode:
-				rtr := dev.(*routerDev)
+				rtr := dev.(*RtrDev)
 				rtr.rmForward(rmflowID)
 			case SwitchCode:
-				swtch := dev.(*switchDev)
+				swtch := dev.(*SwtchDev)
 				swtch.rmForward(rmflowID)
 			}
 		}

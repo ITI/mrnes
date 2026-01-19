@@ -26,7 +26,7 @@ type DevExecDesc struct {
 	ExecTime float64 `json:"exectime" yaml:"exectime"`
 	Bndwdth  float64 `json:"bndwdth" yaml:"bndwdth"`
     DevFunc  string  `json:"devfunc" yaml:"devfunc"`
-    DevFuncApp  string `json:"devfuncapp" yaml:"devfuncapp"`
+	Fixed    int     `json:"fixed" yaml:"fixed"`
 }
 
 // A DevExecList holds a map (Times) whose key is the operation
@@ -188,6 +188,49 @@ type NetDevice interface {
 }
 
 // IntrfcDesc defines a serializable description of a network interface
+type IntrfcFrame struct {
+	// name for interface, unique among interfaces on endpting device.
+	Name string `json:"name" yaml:"name"`
+
+	Groups []string `json:"groups" yaml:"groups"`
+
+	// type of device that is home to this interface, i.e., "Endpt", "Switch", "Router"
+	DevType string `json:"devtype" yaml:"devtype"`
+
+	// whether media used by interface is 'wired' or 'wireless' .... could put other kinds here, e.g., short-wave, satellite
+	MediaType string `json:"mediatype" yaml:"mediatype"`
+
+	// name of endpt, switch, or router on which this interface is resident
+	Device string `json:"device" yaml:"device"`
+
+	// name of interface (on a different device) to which this interface is directly (and singularly) connected
+	Cable string `json:"cable" yaml:"cable"`
+
+	// name of interface (on a different device) to which this interface is directly (and singularly) carried if wired and not on Cable
+	Carry []string `json:"carry" yaml:"carry"`
+
+	// list of names of interface (on a different device) to which this interface is connected through wireless
+	Wireless []string `json:"wireless" yaml:"wireless"`
+
+	// list of names of interface (on a different device) to which this interface is directly connected 
+	Direct []string `json:"direct" yaml:"direct"`
+
+	EgressFunc []string `json:"egressfunc" yaml:"egressfunc"`
+	IngressFunc []string `json:"ingressfunc" yaml:"ingressfunc"`
+
+	Param []string `json:"param" yaml:"param"`
+	
+	// list of names of interface (on a different device) to which this interface is connected the shared network 
+	Networked []string `json:"networked" yaml:"networked"`
+
+	Mode string `json:"mode" yaml:"mode"`
+
+	// name of the network the interface connects to. There is a tacit assumption then that interface reaches routers on the network
+	Faces string `json:"faces" yaml:"faces"`
+}
+
+
+// IntrfcDesc defines a serializable description of a network interface
 type IntrfcDesc struct {
 	// name for interface, unique among interfaces on endpting device.
 	Name string `json:"name" yaml:"name"`
@@ -212,45 +255,100 @@ type IntrfcDesc struct {
 	// list of names of interface (on a different device) to which this interface is connected through wireless
 	Wireless []string `json:"wireless" yaml:"wireless"`
 
+	// list of names of interface (on a different device) to which this interface is directly connected 
+	Direct []string `json:"direct" yaml:"direct"`
+
+	EgressFunc map[string]string `json:"egressfunc" yaml:"egressfunc"`
+	IngressFunc map[string]string `json:"ingressfunc" yaml:"ingressfunc"`
+
+	Param map[string]string `json:"param" yaml:"param"`
+	
+	// list of names of interface (on a different device) to which this interface is connected the shared network 
+	Networked []string `json:"networked" yaml:"networked"`
+
 	Mode string `json:"mode" yaml:"mode"`
 
 	// name of the network the interface connects to. There is a tacit assumption then that interface reaches routers on the network
 	Faces string `json:"faces" yaml:"faces"`
 }
 
-// IntrfcFrame gives a pre-serializable description of an interface, used in model construction.
-// 'Almost' the same as IntrfcDesc, with the exception of one pointer
-type IntrfcFrame struct {
+// IntrfcMarshal defines a serializable description of a network interface
+type IntrfcMarshal struct {
 	// name for interface, unique among interfaces on endpting device.
-	Name string
+	Name string `json:"name" yaml:"name"`
 
-	Groups []string
+	Groups []string `json:"groups" yaml:"groups"`
 
 	// type of device that is home to this interface, i.e., "Endpt", "Switch", "Router"
-	DevType string
+	DevType string `json:"devtype" yaml:"devtype"`
 
 	// whether media used by interface is 'wired' or 'wireless' .... could put other kinds here, e.g., short-wave, satellite
-	MediaType string
-
-	Mode string   "cable, carry, wireless, directed"
+	MediaType string `json:"mediatype" yaml:"mediatype"`
 
 	// name of endpt, switch, or router on which this interface is resident
-	Device string
+	Device string `json:"device" yaml:"device"`
 
-	// pointer to interface (on a different device) to which this interface is directly (and singularly) connected.
-	// this interface and the one pointed to need to have media type "wired"
-	Cable *IntrfcFrame
+	// name of interface (on a different device) to which this interface is directly (and singularly) connected
+	Cable string `json:"cable" yaml:"cable"`
 
-	// pointer to interface (on a different device) to which this interface is directly if wired and not Cable.
-	// this interface and the one pointed to need to have media type "wired", and have "Cable" be empty
-	Carry []*IntrfcFrame
+	// name of interface (on a different device) to which this interface is directly (and singularly) carried if wired and not on Cable
+	Carry []string `json:"carry" yaml:"carry"`
 
-	// A wireless interface may connect to may devices, this slice points to those that can be reached
-	Wireless []*IntrfcFrame
+	// list of names of interface (on a different device) to which this interface is connected through wireless
+	Wireless []string `json:"wireless" yaml:"wireless"`
 
-	// name of the network the interface connects to. We do not require that the media type of the interface be the same
-	// as the media type of the network.
-	Faces string
+	// list of names of interface (on a different device) to which this interface is directly connected 
+	Direct []string `json:"direct" yaml:"direct"`
+
+	// list of names of interface (on a different device) to which this interface is connected the shared network 
+	Networked []string		`json:"networked" yaml:"networked"`
+
+	EgressFunc []string		`json:"egressfunc" yaml:"egressfunc"`
+	IngressFunc []string	`json:"ingressfunc" yaml:"ingressfunc"`
+
+	Param []string			`json:"param" yaml:"param"`
+	
+	Mode string `json:"mode" yaml:"mode"`
+
+	// name of the network the interface connects to. There is a tacit assumption then that interface reaches routers on the network
+	Faces string `json:"faces" yaml:"faces"`
+}
+
+func (idm *IntrfcMarshal) Unmarshal() *IntrfcDesc {
+	id := new(IntrfcDesc)
+	id.Name = idm.Name
+	id.Groups = idm.Groups
+	id.DevType = idm.DevType
+	id.MediaType = idm.MediaType
+	id.Device = idm.Device
+	id.Cable = idm.Cable
+	id.Carry = idm.Carry
+	id.Wireless = idm.Wireless
+	id.Direct = idm.Direct
+	id.Networked = idm.Networked
+	id.Mode = idm.Mode
+	id.Faces = idm.Faces
+
+	id.Param = make(map[string]string)
+	id.EgressFunc = make(map[string]string)
+	id.IngressFunc = make(map[string]string)
+
+	for _, param := range idm.Param {
+		p := strings.Split(param, ",")
+		id.Param[ p[0] ] = p[1]
+	}
+
+	for _, efunc := range idm.EgressFunc {
+		p := strings.Split(efunc, ",")
+		id.EgressFunc[ p[0] ] = p[1]
+	}
+	
+	for _, ifunc := range idm.IngressFunc {
+		p := strings.Split(ifunc, ",")
+		id.IngressFunc[ p[0] ] = p[1]
+	}
+
+	return id	
 }
 
 // DefaultIntrfcName generates a unique string to use as a name for an interface.
@@ -259,128 +357,23 @@ func DefaultIntrfcName(device string) string {
 	return fmt.Sprintf("intrfc@%s[.%d]", device, numberOfIntrfcs)
 }
 
-// CableIntrfcFrames links two interfaces through their 'Cable' attributes
-func CableIntrfcFrames(intrfc1, intrfc2 *IntrfcFrame) {
-	intrfc1.Cable = intrfc2
-	intrfc2.Cable = intrfc1
-}
-
-// CarryIntrfcFrames links two interfaces through their 'Cable' attributes
-func CarryIntrfcFrames(intrfc1, intrfc2 *IntrfcFrame) {
-	found := false
-	for _, carry := range intrfc1.Carry {
-		if carry.Name == intrfc2.Name {
-			found = true
-			break
-		}
-	}
-	if !found {
-		intrfc1.Carry = append(intrfc1.Carry, intrfc2)
-	}
-
-	found = false
-	for _, carry := range intrfc2.Carry {
-		if carry.Name == intrfc1.Name {
-			found = true
-			break
-		}
-	}
-	if !found {
-		intrfc2.Carry = append(intrfc2.Carry, intrfc1)
-	}
-}
-
-// CreateIntrfc is a constructor for [IntrfcFrame] that fills in most of the attributes except Cable.
-// Arguments name the device holding the interface and its type, the type of communication fabric the interface uses, and the
-// name of the network the interface connects to
-func CreateIntrfc(device, name, devType, mediaType, faces string) *IntrfcFrame {
-	intrfc := new(IntrfcFrame)
-
-	// counter used in the generation of default names
-	numberOfIntrfcs += 1
-
-	// an empty string given as name flags that we should create a default one.
-	if len(name) == 0 {
-		name = DefaultIntrfcName(device)
-	}
-
-	// fill in structure attributes included in function call
-	intrfc.Device = device
-	intrfc.Name = name
-	intrfc.DevType = devType
-	intrfc.MediaType = mediaType
-	intrfc.Faces = faces
-	intrfc.Wireless = make([]*IntrfcFrame, 0)
-	intrfc.Groups = []string{}
-
-	// if the device in which this interface is embedded is not a router we are done
-	if devType != "Router" {
-		return intrfc
-	}
-
-	// embedded in a router. Get its frame and that of the network which is faced
-	rtr := devByName[device].(*RouterFrame)
-	net := netByName[faces]
-
-	// before adding the router to the network's list of routers, check for duplication
-	// (based on the router's name)
-	duplicated := false
-	for _, stored := range net.Routers {
-		if rtr.Name == stored.Name {
-			duplicated = true
-
-			break
-		}
-	}
-
-	// OK to save
-	if !duplicated {
-		net.Routers = append(net.Routers, rtr)
-	}
-
-	return intrfc
-}
-
 func (ifcf *IntrfcFrame) AddGroup(groupName string) {
 	if !slices.Contains(ifcf.Groups, groupName) {
 		ifcf.Groups = append(ifcf.Groups, groupName)
 	}
 }
 
-// Transform converts an IntrfcFrame and returns an IntrfcDesc, for serialization.
-func (ifcf *IntrfcFrame) Transform() IntrfcDesc {
-	// most attributes are stright copies
-	intrfcDesc := new(IntrfcDesc)
-	intrfcDesc.Device = ifcf.Device
-	intrfcDesc.Name = ifcf.Name
-	intrfcDesc.DevType = ifcf.DevType
-	intrfcDesc.MediaType = ifcf.MediaType
-	intrfcDesc.Faces = ifcf.Faces
-	intrfcDesc.Groups = ifcf.Groups
-	intrfcDesc.Carry = make([]string, 0)
-	intrfcDesc.Wireless = make([]string, 0)
-	intrfcDesc.Mode = ifcf.Mode
-
-	// a IntrfcDesc defines its Cable field to be a string, which
-	// we set here to be the name of the interface the IntrfcFrame version
-	// points to
-	if ifcf.Cable != nil {
-		intrfcDesc.Cable = ifcf.Cable.Name
+func (ifcf *IntrfcDesc) AddDictEntry(dictName, key, value string) {
+	switch dictName {
+		case "egressfunc","EgressFunc","egress","egress_func":
+			ifcf.EgressFunc[key] = value
+		case "ingressfunc","IngressFunc","ingress","ingress_func" :
+			ifcf.IngressFunc[key] = value
+		case "param","Param":
+			ifcf.Param[key] = value
 	}
-
-	// a IntrfcDesc defines its Carry field to be a string, which
-	// we set here to be the name of the interface the IntrfcFrame version
-	// points to
-	for _, carry := range ifcf.Carry {
-		intrfcDesc.Carry = append(intrfcDesc.Carry, carry.Name)
-	}
-
-	for _, connection := range ifcf.Wireless {
-		intrfcDesc.Wireless = append(intrfcDesc.Wireless, connection.Name)
-	}
-
-	return *intrfcDesc
 }
+
 
 // isConnected is part of a set of functions and data structures useful in managing
 // construction of a communication network. It indicates whether two devices whose
@@ -425,231 +418,6 @@ func markConnected(id1, id2 string) {
 	devConnected[id2] = append(devConnected[id2], id1)
 }
 
-// determine whether intrfc1 is in the Carry slice of intrfc2
-func carryContained(intrfc1, intrfc2 *IntrfcFrame) bool {
-	for _, intrfc := range intrfc2.Carry {
-		if intrfc == intrfc1 || intrfc.Name == intrfc1.Name {
-			return true
-		}
-	}
-	return false
-}
-
-// ConnectDevs establishes a 'cabled' or 'carry' connection (creating interfaces if needed) between
-// devices dev1 and dev2 (recall that NetDevice is an interface satisified by Endpt, Router, Switch)
-func ConnectDevs(dev1, dev2 NetDevice, cable bool, faces string) {
-	// if already connected we don't do anything
-	if isConnected(dev1.DevID(), dev2.DevID()) {
-		return
-	}
-
-	// this call will record the connection
-	markConnected(dev1.DevID(), dev2.DevID())
-
-	// ensure that both devices are known to the network
-	net := netByName[faces]
-	err := net.IncludeDev(dev1, "wired", true)
-	if err != nil {
-		panic(err)
-	}
-	err = net.IncludeDev(dev2, "wired", true)
-	if err != nil {
-		panic(err)
-	}
-
-	// for each device collect all the interfaces that face the named network and are not wireless
-	intrfcs1 := []*IntrfcFrame{}
-	intrfcs2 := []*IntrfcFrame{}
-
-	for _, intrfc := range dev2.DevInterfaces() {
-		if intrfc.Faces == faces && !(intrfc.MediaType == "wireless") {
-			intrfcs2 = append(intrfcs2, intrfc)
-		}
-	}
-
-	for _, intrfc := range dev1.DevInterfaces() {
-		if intrfc.Faces == faces && !(intrfc.MediaType == "wireless") {
-			intrfcs1 = append(intrfcs1, intrfc)
-		}
-	}
-
-	// check whether the connection requested exists already or we can complete it
-	// without creating new interfaces
-
-	if cable {
-		for _, intrfc1 := range intrfcs1 {
-			for _, intrfc2 := range intrfcs2 {
-
-				// keep looping if we're looking for cable and they don't match
-				if cable && intrfc1.Cable != nil && intrfc1.Cable != intrfc2 {
-					continue
-				}
-
-				// either intrfc1.cable is nil or intrfc is connected already to intrfc2.
-				// so then if intrfc2.cable is nil or is connected to intrfc1 we can complete the connection and leave
-				if cable && (intrfc2.Cable == intrfc1 || intrfc2.Cable == nil) {
-					intrfc1.Cable = intrfc2
-					intrfc2.Cable = intrfc1
-					return
-				}
-			}
-		}
-	} else {
-		// see whether we can establish the connection without new interfaces
-		for _, intrfc1 := range intrfcs1 {
-			for _, intrfc2 := range intrfcs2 {
-				if carryContained(intrfc1, intrfc2) && !carryContained(intrfc2, intrfc1) {
-					// put intrfc2 in intrfc1's Carry slice
-					intrfc2.Carry = append(intrfc2.Carry, intrfc1)
-					return
-				}
-				if carryContained(intrfc2, intrfc1) && !carryContained(intrfc1, intrfc2) {
-					// put intrfc1 in intrfc2's Carry slice
-					intrfc1.Carry = append(intrfc1.Carry, intrfc1)
-					return
-				}
-			}
-		}
-	}
-
-	// no prior reason to complete connection between dev1 and dev2
-	// see whether each has a 'free' interface, meaning it
-	// points to the right network but is not yet cabled or carried
-	var free1 *IntrfcFrame
-	var free2 *IntrfcFrame
-
-	// check dev1's interfaces
-	for _, intrfc1 := range intrfcs1 {
-		// we're looking to cable, the interface is facing the right network,
-		// and it's cabling is empty
-		if intrfc1.Faces == faces && intrfc1.Cable == nil {
-			free1 = intrfc1
-			break
-		}
-	}
-
-	// if dev1 does not have a free interface, create one
-	if free1 == nil {
-		intrfcName := DefaultIntrfcName(dev1.DevName())
-		free1 = CreateIntrfc(dev1.DevName(), intrfcName, dev1.DevType(), "wired", faces)
-		err := dev1.DevAddIntrfc(free1)
-		if err != nil {
-			panic(err)
-		}
-	}
-
-	// check dev2's interfaces
-	for _, intrfc2 := range intrfcs2 {
-		if intrfc2.Faces == faces && intrfc2.Cable == nil {
-			free2 = intrfc2
-			break
-		}
-	}
-
-	// if dev2 does not have a free interface, create one
-	if free2 == nil {
-		intrfcName := DefaultIntrfcName(dev2.DevName())
-		free2 = CreateIntrfc(dev2.DevName(), intrfcName, dev2.DevType(), "wired", faces)
-		err := dev2.DevAddIntrfc(free2)
-		if err != nil {
-			panic(err)
-		}
-	}
-
-	// found the interfaces, make the connection, using cable or carry as directed by the input argument
-	if cable {
-		free1.Cable = free2
-		free2.Cable = free1
-	} else {
-		free1.Carry = append(free1.Carry, free2)
-		free2.Carry = append(free2.Carry, free1)
-	}
-}
-
-// WirelessConnectTo establishes a wireless connection (creating interfaces if needed)
-// between a hub and a device
-func (rf *RouterFrame) WirelessConnectTo(dev NetDevice, faces string) error {
-	// ensure that both devices are known to the network
-	net := netByName[faces]
-	err := net.IncludeDev(rf, "wireless", true)
-	if err != nil {
-		return err
-	}
-
-	err = net.IncludeDev(dev, "wireless", true)
-	if err != nil {
-		return err
-	}
-
-	// ensure that hub has wireless interface facing the named network
-	var hubIntrfc *IntrfcFrame
-	for _, intrfc := range rf.Interfaces {
-		if intrfc.MediaType == "wireless" && intrfc.Faces == faces {
-			hubIntrfc = intrfc
-			break
-		}
-	}
-
-	// create an interface if necessary
-	if hubIntrfc == nil {
-		intrfcName := DefaultIntrfcName(rf.DevName())
-		hubIntrfc = CreateIntrfc(rf.DevName(), intrfcName, rf.DevType(), "wireless", faces)
-		err := rf.DevAddIntrfc(hubIntrfc)
-		if err != nil {
-			panic(err)
-		}
-	}
-
-	// ensure that device has wireless interface facing the named network
-	var devIntrfc *IntrfcFrame
-	for _, intrfc := range dev.DevInterfaces() {
-		if intrfc.MediaType == "wireless" && intrfc.Faces == faces {
-			devIntrfc = intrfc
-			break
-		}
-	}
-
-	// create an interface if necessary
-	if devIntrfc == nil {
-		intrfcName := DefaultIntrfcName(dev.DevName())
-		devIntrfc = CreateIntrfc(dev.DevName(), intrfcName, dev.DevType(), "wireless", faces)
-		err := dev.DevAddIntrfc(devIntrfc)
-		if err != nil {
-			panic(err)
-		}
-	}
-
-	hubIntrfcName := hubIntrfc.Name
-	devIntrfcName := devIntrfc.Name
-
-	// check whether dev is already known to hub
-	devKnown := false
-	for _, hconn := range hubIntrfc.Wireless {
-		if hconn.Name == devIntrfcName {
-			devKnown = true
-			break
-		}
-	}
-
-	// check whether hub is already known to dev
-	hubKnown := false
-	for _, dconn := range devIntrfc.Wireless {
-		if dconn.Name == hubIntrfcName {
-			hubKnown = true
-			break
-		}
-	}
-
-	// add as needed
-	if !devKnown {
-		hubIntrfc.Wireless = append(hubIntrfc.Wireless, devIntrfc)
-	}
-	if !hubKnown {
-		devIntrfc.Wireless = append(devIntrfc.Wireless, hubIntrfc)
-	}
-	return nil
-}
-
 // A NetworkFrame holds the attributes of a network during the model construction phase
 type NetworkFrame struct {
 	// Name is a unique name across all objects in the simulation. It is used universally to reference this network
@@ -671,6 +439,8 @@ type NetworkFrame struct {
 
 	// any endpt with an interface that faces this network is in this list
 	Switches []*SwitchFrame
+
+	Param map[string]string
 }
 
 // NetworkDesc is a serializable version of the Network information, where
@@ -684,7 +454,43 @@ type NetworkDesc struct {
 	Endpts    []string `json:"endpts" yaml:"endpts"`
 	Routers   []string `json:"routers" yaml:"routers"`
 	Switches  []string `json:"switches" yaml:"switches"`
+	Param     map[string]string `json:"param" yaml:"param"`
 }
+
+// NetworkDesc is a serializable version of the Network information, where
+// the pointers to routers, and switches are replaced by the string
+// names of those entities
+type NetworkMarshal struct {
+	Name      string   `json:"name" yaml:"name"`
+	Groups    []string `json:"groups" yaml:"groups"`
+	NetScale  string   `json:"netscale" yaml:"netscale"`
+	MediaType string   `json:"mediatype" yaml:"mediatype"`
+	Endpts    []string `json:"endpts" yaml:"endpts"`
+	Routers   []string `json:"routers" yaml:"routers"`
+	Switches  []string `json:"switches" yaml:"switches"`
+	Param     []string `json:"param" yaml:"param"`
+}
+
+func (ndm *NetworkMarshal) Unmarshal() *NetworkDesc {
+	nd := new(NetworkDesc)
+	nd.Name = ndm.Name
+	nd.Groups = ndm.Groups
+	nd.NetScale = ndm.NetScale
+	nd.MediaType = ndm.MediaType
+	nd.Endpts = ndm.Endpts
+	nd.Routers = ndm.Routers
+	nd.Switches = ndm.Switches
+
+	nd.Param = make(map[string]string)
+	for _, param := range ndm.Param {
+		p := strings.Split(param,",")
+		key := p[0]
+		value := p[1]
+		nd.Param[key] = value
+	}
+	return nd
+}
+
 
 // CreateNetwork is a constructor, with all the inherent attributes specified
 func CreateNetwork(name, NetScale string, MediaType string) *NetworkFrame {
@@ -698,7 +504,7 @@ func CreateNetwork(name, NetScale string, MediaType string) *NetworkFrame {
 	nf.Switches = make([]*SwitchFrame, 0)
 	nf.Endpts = make([]*EndptFrame, 0)
 	nf.Groups = []string{}
-
+	nf.Param = make(map[string]string)
 	objTypeByName[name] = "Network" // object name gets you object type
 	netByName[name] = nf            // network name gets you network frame
 
@@ -737,61 +543,6 @@ func DevNetworks(dev NetDevice) string {
 	return strings.Join(nets, ",")
 }
 
-// IncludeDev makes sure that the network device being offered
-//
-//	a) has an interface facing the network
-//	b) is included in the network's list of those kind of devices
-func (nf *NetworkFrame) IncludeDev(dev NetDevice, mediaType string, chkIntrfc bool) error {
-	devName := dev.DevName()
-	devType := dev.DevType()
-
-	var intrfc *IntrfcFrame
-
-	// check consistency of network media type and mediaType argument.
-	// If mediaType is wireless then network must be wireless.   It is
-	// permitted though to have the network be wireless and the mediaType be wired.
-	if mediaType == "wireless" && !(nf.MediaType == "wireless") {
-		return fmt.Errorf("including a wireless device in a wired network")
-	}
-
-	// if the device does not have an interface pointed at the network, make one
-	if chkIntrfc && !nf.FacedBy(dev) {
-		// create the interface
-		intrfcName := DefaultIntrfcName(dev.DevName())
-		intrfc = CreateIntrfc(devName, intrfcName, devType, mediaType, nf.Name)
-	}
-
-	// add it to the right list in the network
-	switch devType {
-	case "Endpt":
-		endpt := dev.(*EndptFrame)
-		if intrfc != nil {
-			endpt.Interfaces = append(endpt.Interfaces, intrfc)
-		}
-		if !endptPresent(nf.Endpts, endpt) {
-			nf.Endpts = append(nf.Endpts, endpt)
-		}
-	case "Router":
-		rtr := dev.(*RouterFrame)
-		if intrfc != nil {
-			rtr.Interfaces = append(rtr.Interfaces, intrfc)
-		}
-		if !routerPresent(nf.Routers, rtr) {
-			nf.Routers = append(nf.Routers, rtr)
-		}
-
-	case "Switch":
-		swtch := dev.(*SwitchFrame)
-		if intrfc != nil {
-			swtch.Interfaces = append(swtch.Interfaces, intrfc)
-		}
-		if !switchPresent(nf.Switches, swtch) {
-			nf.Switches = append(nf.Switches, swtch)
-		}
-	}
-	return nil
-}
-
 // AddRouter includes the argument router into the network,
 func (nf *NetworkFrame) AddRouter(rtrf *RouterFrame) error {
 	// check whether a router with this same name already exists here
@@ -825,37 +576,6 @@ func (nf *NetworkFrame) AddSwitch(swtch *SwitchFrame) error {
 	return nil
 }
 
-// Transform converts a network frame into a network description.
-// It copies string attributes, and converts pointers to routers, and switches
-// to strings with the names of those entities
-func (nf *NetworkFrame) Transform() NetworkDesc {
-	nd := new(NetworkDesc)
-	nd.Name = nf.Name
-	nd.NetScale = nf.NetScale
-	nd.MediaType = nf.MediaType
-	nd.Groups = nf.Groups
-
-	// in the frame the routers are pointers to objects, now we store their names
-	nd.Routers = make([]string, len(nf.Routers))
-	for idx := 0; idx < len(nf.Routers); idx += 1 {
-		nd.Routers[idx] = nf.Routers[idx].Name
-	}
-
-	// in the frame the routers are pointers to objects, now we store their names
-	nd.Endpts = make([]string, len(nf.Endpts))
-	for idx := 0; idx < len(nf.Endpts); idx += 1 {
-		nd.Endpts[idx] = nf.Endpts[idx].Name
-	}
-
-	// in the frame the routers are pointers to objects, now we store their names
-	nd.Switches = make([]string, len(nf.Switches))
-	for idx := 0; idx < len(nf.Switches); idx += 1 {
-		nd.Switches[idx] = nf.Switches[idx].Name
-	}
-
-	return *nd
-}
-
 // RouterDesc describes parameters of a Router in the topology.
 type RouterDesc struct {
 	// Name is unique string identifier used to reference the router
@@ -866,8 +586,54 @@ type RouterDesc struct {
 	// Model is an attribute like "Cisco 6400". Used primarily in run-time configuration
 	Model string `json:"model" yaml:"model"`
 
+	DevOp map[string]string `json:"dev_op" yaml:"dev_op"`
+	Param map[string]string `json:"param" yaml:"param"`
+
 	// list of names interfaces that describe the ports of the router
 	Interfaces []IntrfcDesc `json:"interfaces" yaml:"interfaces"`
+}
+
+// RouterMarshal describes parameters of a Router in a serialized topology.
+type RouterMarshal struct {
+	// Name is unique string identifier used to reference the router
+	Name string `json:"name" yaml:"name"`
+
+	Groups []string `json:"groups" yaml:"groups"`
+
+	// Model is an attribute like "Cisco 6400". Used primarily in run-time configuration
+	Model string `json:"model" yaml:"model"`
+
+	DevOp []string `json:"dev_op" yaml:"dev_op"`
+
+	Param []string `json:"param" yaml:"param"`
+
+	// list of names interfaces that describe the ports of the router
+	Interfaces []IntrfcMarshal `json:"interfaces" yaml:"interfaces"`
+}
+
+func (rdm *RouterMarshal) Unmarshal() *RouterDesc {
+	rd := new(RouterDesc)
+	rd.Name = rdm.Name
+	rd.Groups = rdm.Groups
+	rd.Model  = rdm.Model
+
+	rd.Param = make(map[string]string)
+	for _, param := range rdm.Param {
+		p := strings.Split(param, ",")
+		rd.Param[ p[0] ] = p[1]		
+	}
+
+	rd.DevOp = make(map[string]string)
+	for _, dev_op := range rdm.DevOp {
+		p := strings.Split(dev_op, ",")
+		rd.DevOp[ p[0] ] = p[1]		
+	}
+
+	rd.Interfaces = make([]IntrfcDesc,0)
+	for _, intrfc := range rdm.Interfaces {
+		rd.Interfaces = append(rd.Interfaces, *intrfc.Unmarshal() )
+	}
+	return rd
 }
 
 // RouterFrame describes parameters of a Router in the topology in pre-serialized form
@@ -876,6 +642,8 @@ type RouterFrame struct {
 	Groups     []string
 	Model      string         // identifical to RouterDesc attribute
 	Interfaces []*IntrfcFrame // list of interface frames that describe the ports of the router
+	Param	   map[string]string
+	DevOp      map[string]string
 }
 
 // DefaultRouterName returns a unique name for a router
@@ -900,6 +668,8 @@ func CreateRouter(name, model string) *RouterFrame {
 	rtrByName[name] = rtr
 	rtr.Interfaces = make([]*IntrfcFrame, 0)
 	rtr.Groups = []string{}
+	rtr.Param = make(map[string]string)
+	rtr.DevOp = make(map[string]string)
 	return rtr
 }
 
@@ -956,6 +726,13 @@ func (rf *RouterFrame) AddIntrfc(intrfc *IntrfcFrame) error {
 	return nil
 }
 
+func (rf *RouterDesc) AddParam(dictName, key, value string) {
+	switch dictName {
+		case "param", "Param":
+			rf.Param[key] = value
+	}
+}	
+
 // DevAddIntrfc includes an IntrfcFrame to the NetDevice
 func (rf *RouterFrame) DevAddIntrfc(iff *IntrfcFrame) error {
 	return rf.AddIntrfc(iff)
@@ -968,22 +745,6 @@ func (rf *RouterFrame) AddGroup(groupName string) {
 	}
 }
 
-// Transform returns a serializable RouterDesc, transformed from a RouterFrame.
-func (rf *RouterFrame) Transform() RouterDesc {
-	rd := new(RouterDesc)
-	rd.Name = rf.Name
-	rd.Model = rf.Model
-	rd.Groups = rf.Groups
-
-	// create serializable representation of the interfaces by calling the Transform method on their Frame representation
-	rd.Interfaces = make([]IntrfcDesc, len(rf.Interfaces))
-	for idx := 0; idx < len(rf.Interfaces); idx += 1 {
-		rd.Interfaces[idx] = rf.Interfaces[idx].Transform()
-	}
-
-	return *rd
-}
-
 // FlowFrame describes parameters of a Router in the topology in pre-serialized form
 type FlowFrame struct {
 	Name      string   `json:"name" yaml:"name"`
@@ -993,6 +754,7 @@ type FlowFrame struct {
 	ReqRate   float64  `json:"reqrate" yaml:"reqrate"`
 	FrameSize int      `json:"framesize" yaml:"framesize"`
 	Groups    []string `json:"groups" yaml:"groups"`
+	Param     map[string]string `json:"param" yaml:"param"`
 }
 
 // DefaultFlowName returns a unique name for a flow
@@ -1020,6 +782,7 @@ func CreateFlowFrame(name, srcDev, dstDev, mode string, reqRate float64, frameSi
 	devByName[name] = ff
 	flowByName[name] = ff
 	ff.Groups = []string{}
+	ff.Param = make(map[string]string)
 	return ff
 }
 
@@ -1070,28 +833,85 @@ type FlowDesc struct {
 	ReqRate   float64  `json:"reqrate" yaml:"reqrate"`
 	FrameSize int      `json:"framesize" yaml:"framesize"`
 	Groups    []string `json:"groups" yaml:"groups"`
+
+	Param   map[string]string `json:"param" yaml:"param"`
 }
 
+// FlowMarshal describes parameters of a Flow in the topology.
+type FlowMarshal struct {
+	// Name is unique string identifier used to reference the flow
+	Name      string   `json:"name" yaml:"name"`
+	SrcDev    string   `json:"srcdev"  yaml:"srcdev"`
+	DstDev    string   `json:"dstdev"  yaml:"dstdev"`
+	Mode      string   `json:"mode"    yaml:"mode"`
+	ReqRate   float64  `json:"reqrate" yaml:"reqrate"`
+	FrameSize int      `json:"framesize" yaml:"framesize"`
+	Groups    []string `json:"groups" yaml:"groups"`
+	Param     []string `json:"param" yaml:"param"`
+}
 
-// Transform returns a serializable Flow, transformed from a FlowFrame.
-func (ff *FlowFrame) Transform() FlowDesc {
+func (fdm *FlowMarshal) Unmarshal() *FlowDesc {
 	fd := new(FlowDesc)
-	fd.Name = ff.Name
-	fd.SrcDev = ff.SrcDev
-	fd.DstDev = ff.DstDev
-	fd.Mode = ff.Mode
-	fd.ReqRate = ff.ReqRate
-	fd.FrameSize = ff.FrameSize
-	fd.Groups = ff.Groups
-	return *fd
+	fd.Name = fdm.Name
+	fd.SrcDev = fdm.SrcDev
+	fd.DstDev = fdm.DstDev
+	fd.Mode = fdm.Mode
+	fd.ReqRate = fdm.ReqRate
+	fd.FrameSize = fdm.FrameSize
+	fd.Groups = fdm.Groups
+
+	fd.Param = make(map[string]string)
+	for _, param := range fdm.Param {
+		p := strings.Split(param, ",")
+		fd.Param[ p[0] ] = p[1]
+	}
+	return fd
 }
 
-// SwitchDesc holds a serializable representation of a switch.
+
+// SwitchDesc holds a deserializable representation of a switch.
 type SwitchDesc struct {
 	Name       string       `json:"name" yaml:"name"`
 	Groups     []string     `json:"groups" yaml:"groups"`
 	Model      string       `json:"model" yaml:"model"`
 	Interfaces []IntrfcDesc `json:"interfaces" yaml:"interfaces"`
+	DevOp      map[string]string `json:"dev_op" yaml:"dev_op"`
+	Param map[string]string `json:"param" yaml:"param"`
+}
+
+// SwitchMarshal holds a serializable representation of a switch.
+type SwitchMarshal struct {
+	Name       string          `json:"name" yaml:"name"`
+	Groups     []string        `json:"groups" yaml:"groups"`
+	Model      string          `json:"model" yaml:"model"`
+	Interfaces []IntrfcMarshal `json:"interfaces" yaml:"interfaces"`
+	DevOp []string             `json:"dev_op" yaml:"dev_op"`
+	Param []string             `json:"param" yaml:"param"`
+}
+
+func (sdm *SwitchMarshal) Unmarshal() *SwitchDesc {
+	sd := new(SwitchDesc)
+	sd.Name = sdm.Name
+	sd.Groups = sdm.Groups
+	sd.Model  = sdm.Model
+
+	sd.Param = make(map[string]string)
+	for _, param := range sdm.Param {
+		p := strings.Split(param, ",")
+		sd.Param[ p[0] ] = p[1]		
+	}
+
+	sd.DevOp = make(map[string]string)
+	for _, dev_op := range sdm.DevOp {
+		p := strings.Split(dev_op, ",")
+		sd.DevOp[ p[0] ] = p[1]		
+	}
+
+	sd.Interfaces = make([]IntrfcDesc,0)
+	for _, intrfc := range sdm.Interfaces {
+		sd.Interfaces = append(sd.Interfaces,  *intrfc.Unmarshal() )
+	}
+	return sd
 }
 
 // SwitchFrame holds a pre-serialization representation of a Switch
@@ -1099,6 +919,7 @@ type SwitchFrame struct {
 	Name       string // unique string identifier used to reference the router
 	Groups     []string
 	Model      string         // device model identifier
+	Param      map[string]string
 	Interfaces []*IntrfcFrame // interface frames that describe the ports of the router
 }
 
@@ -1122,7 +943,7 @@ func CreateSwitch(name, model string) *SwitchFrame {
 	sf.Model = model
 	sf.Interfaces = make([]*IntrfcFrame, 0) // initialize for additions
 	sf.Groups = []string{}
-
+	sf.Param = make(map[string]string)
 	return sf
 }
 
@@ -1163,6 +984,13 @@ func (sf *SwitchFrame) AddIntrfc(iff *IntrfcFrame) error {
 	sf.Interfaces = append(sf.Interfaces, iff)
 
 	return nil
+}
+
+func (sf *SwitchDesc) AddParam(dictName, key, value string) {
+	switch dictName {
+		case "Param", "param":
+			sf.Param[key] = value
+	}
 }
 
 // AddGroup adds a group to a switch's list of groups, if not already present in that list
@@ -1209,23 +1037,7 @@ func (sf *SwitchFrame) DevAddIntrfc(iff *IntrfcFrame) error {
 	return sf.AddIntrfc(iff)
 }
 
-// Transform returns a serializable SwitchDesc, transformed from a SwitchFrame.
-func (sf *SwitchFrame) Transform() SwitchDesc {
-	sd := new(SwitchDesc)
-	sd.Name = sf.Name
-	sd.Model = sf.Model
-	sd.Groups = sf.Groups
-
-	// serialize the interfaces by calling their own serialization routines
-	sd.Interfaces = make([]IntrfcDesc, len(sf.Interfaces))
-	for idx := 0; idx < len(sf.Interfaces); idx += 1 {
-		sd.Interfaces[idx] = sf.Interfaces[idx].Transform()
-	}
-
-	return *sd
-}
-
-// EndptDesc defines serializable representation of an endpoint .
+// EndptDesc defines deserialized representation of an endpoint .
 type EndptDesc struct {
 	Name       string            `json:"name" yaml:"name"`
 	Groups     []string          `json:"groups" yaml:"groups"`
@@ -1233,7 +1045,47 @@ type EndptDesc struct {
 	Cores      int               `json:"cores" yaml:"cores"`
 	Accel      map[string]string `json:"accel" yaml:"accel"`
 	Interfaces []IntrfcDesc      `json:"interfaces" yaml:"interfaces"`
+	Param map[string]string      `json:"param" yaml:"param"`
     Extern     string            `json:"extern" yaml:"extern"`
+}
+
+// EndptMarshal defines serializable representation of an endpoint .
+type EndptMarshal struct {
+	Name       string            `json:"name" yaml:"name"`
+	Groups     []string          `json:"groups" yaml:"groups"`
+	Model      string            `json:"model" yaml:"model"`
+	Cores      int               `json:"cores" yaml:"cores"`
+	Accel      []string          `json:"accel" yaml:"accel"`
+	Interfaces []IntrfcMarshal   `json:"interfaces" yaml:"interfaces"`
+	Param      []string          `json:"param" yaml:"param"`
+    Extern     string            `json:"extern" yaml:"extern"`
+}
+
+func (eptdm *EndptMarshal) Unmarshal() *EndptDesc {
+	eptd := new(EndptDesc)
+	eptd.Name = eptdm.Name
+	eptd.Groups = eptdm.Groups
+	eptd.Model  = eptdm.Model
+	eptd.Cores  = eptdm.Cores
+	eptd.Extern = eptdm.Extern
+
+	eptd.Param = make(map[string]string)
+	for _, param := range eptdm.Param {
+		p := strings.Split(param, ",")
+		eptd.Param[ p[0] ] = p[1]		
+	}
+
+	eptd.Accel = make(map[string]string)
+	for _, accel := range eptdm.Accel {
+		p := strings.Split(accel, ",")
+		eptd.Accel[ p[0] ] = p[1]		
+	}
+
+	eptd.Interfaces = make([]IntrfcDesc,0)
+	for _, intrfc := range eptdm.Interfaces {
+		eptd.Interfaces = append(eptd.Interfaces, *intrfc.Unmarshal() )
+	}
+	return eptd
 }
 
 // EndptFrame defines pre-serialization representation of a Endpt
@@ -1244,6 +1096,7 @@ type EndptFrame struct {
 	Cores      int
 	Accel      map[string]string
 	Interfaces []*IntrfcFrame // list of interfaces that describe the networks the endpt connects to
+	Param      map[string]string
 }
 
 // DefaultEndptName returns unique name for a endpt
@@ -1294,6 +1147,7 @@ func CreateEndpt(name, etype string, model string, cores int) *EndptFrame {
 	epf.Cores = cores
 
 	epf.Accel = make(map[string]string)
+	epf.Param = make(map[string]string)
 
 	// get a (presumeably unique) string name
 	if len(name) == 0 {
@@ -1307,29 +1161,6 @@ func CreateEndpt(name, etype string, model string, cores int) *EndptFrame {
 	epf.Groups = []string{}
 
 	return epf
-}
-
-// Transform returns a serializable EndptDesc, transformed from a EndptFrame.
-func (epf *EndptFrame) Transform() EndptDesc {
-	hd := new(EndptDesc)
-	hd.Name = epf.Name
-	hd.Model = epf.Model
-	hd.Groups = make([]string, len(epf.Groups))
-	copy(hd.Groups, epf.Groups)
-
-	hd.Cores = epf.Cores
-	hd.Accel = make(map[string]string)
-	for key, value := range epf.Accel {
-		hd.Accel[key] = value
-	}
-
-	// serialize the interfaces by calling the interface transformation function
-	hd.Interfaces = make([]IntrfcDesc, len(epf.Interfaces))
-	for idx := 0; idx < len(epf.Interfaces); idx += 1 {
-		hd.Interfaces[idx] = epf.Interfaces[idx].Transform()
-	}
-
-	return *hd
 }
 
 // AddIntrfc includes a new interface frame for the endpt.
@@ -1349,6 +1180,13 @@ func (epf *EndptFrame) AddIntrfc(iff *IntrfcFrame) error {
 	epf.Interfaces = append(epf.Interfaces, iff)
 	return nil
 }
+
+func (epf *EndptDesc) AddDictEntry(dictName, key, value string) {
+	switch dictName {
+		case "Param","param":
+			epf.Param[key] = value
+	}
+}	
 
 // AddAccel includes the name of an accelerator PIC in the Endpoint, including a core
 // count if greater than 1
@@ -1437,47 +1275,6 @@ func (epf *EndptFrame) DevInterfaces() []*IntrfcFrame {
 // DevAddIntrfc includes an IntrfcFrame to a NetDevice's list of IntrfcFrames
 func (epf *EndptFrame) DevAddIntrfc(iff *IntrfcFrame) error {
 	return epf.AddIntrfc(iff)
-}
-
-// ConnectNetworks creates router that enables traffic to pass between
-// the two argument networks. 'newRtr' input variable governs whether
-// a new router is absolutely created (allowing for multiple connections),
-// or only if there is no existing connection
-func ConnectNetworks(net1, net2 *NetworkFrame, newRtr bool) (*RouterFrame, error) {
-	// count the number of routers that net1 and net2 share already
-	shared := 0
-	for _, rtr1 := range net1.Routers {
-		for _, rtr2 := range net2.Routers {
-			if rtr1.Name == rtr2.Name {
-				shared += 1
-			}
-		}
-	}
-
-	// if one or more is shared already and newRtr is false, just return nil
-	if shared > 0 && !newRtr {
-		return nil, nil
-	}
-
-	// create a router that has one interface towards net1 and the other towards net1
-	name := "Rtr:(" + net1.Name + "-" + net2.Name + ")"
-	if net2.Name < net1.Name {
-		name = "Rtr:(" + net2.Name + "-" + net1.Name + ")"
-	}
-
-	// append shared+1 to ensure no duplication in router names
-	name = fmt.Sprintf("%s.[%d]", name, shared+1)
-	rtr := CreateRouter(name, "")
-
-	// create an interface bound to rtr that faces net1
-	intrfc1 := CreateIntrfc(rtr.Name, "", "Router", net1.MediaType, net1.Name)
-	intrfc1Err := rtr.AddIntrfc(intrfc1)
-
-	// create an interface bound to rtr that faces net2
-	intrfc2 := CreateIntrfc(rtr.Name, "", "Router", net2.MediaType, net2.Name)
-	intrfc2Err := rtr.AddIntrfc(intrfc2)
-
-	return rtr, ReportErrs([]error{intrfc1Err, intrfc2Err})
 }
 
 // The TopoCfgFrame struc gives the highest level structure of the topology,
@@ -1588,51 +1385,17 @@ func (tf *TopoCfgFrame) Consolidate() error {
 	return nil
 }
 
-// Transform transforms the slices of pointers to network objects
-// into slices of instances of those objects, for serialization
-func (tf *TopoCfgFrame) Transform() TopoCfg {
-	// first ensure that the TopoCfgFrame is consolidated
-	cerr := tf.Consolidate()
-	if cerr != nil {
-		panic(cerr)
-	}
-
-	// create the TopoCfg
-	TD := new(TopoCfg)
-	TD.Name = tf.Name
-
-	TD.Endpts = make([]EndptDesc, 0)
-	for _, endptf := range tf.Endpts {
-		endpt := endptf.Transform()
-		TD.Endpts = append(TD.Endpts, endpt)
-	}
-
-	TD.Networks = make([]NetworkDesc, 0)
-	for _, netf := range tf.Networks {
-		net := netf.Transform()
-		TD.Networks = append(TD.Networks, net)
-	}
-
-	TD.Routers = make([]RouterDesc, 0)
-	for _, rtrf := range tf.Routers {
-		rtr := rtrf.Transform()
-		TD.Routers = append(TD.Routers, rtr)
-	}
-
-	TD.Switches = make([]SwitchDesc, 0)
-	for _, switchf := range tf.Switches {
-		swtch := switchf.Transform()
-		TD.Switches = append(TD.Switches, swtch)
-	}
-
-	return *TD
-}
-
 type RtrDescSlice []RouterDesc
 type EndptDescSlice []EndptDesc
 type NetworkDescSlice []NetworkDesc
 type SwitchDescSlice []SwitchDesc
 type FlowDescSlice []FlowDesc
+
+type RtrMarshalSlice []RouterMarshal
+type EndptMarshalSlice []EndptMarshal
+type NetworkMarshalSlice []NetworkMarshal
+type SwitchMarshalSlice []SwitchMarshal
+type FlowMarshalSlice []FlowMarshal
 
 // TopoCfg contains all of the networks, routers, and
 // endpts, as they are listed in the json file.
@@ -1644,6 +1407,55 @@ type TopoCfg struct {
 	Switches SwitchDescSlice  `json:"switches" yaml:"switches"`
 	Flows    FlowDescSlice    `json:"flows" yaml:"flows"`
 }
+
+// TopoCfgMarshal contains all of the networks, routers, and
+// endpts, as they are listed in the file.
+type TopoCfgMarshal struct {
+	Name     string           `json:"name" yaml:"name"`
+	Networks NetworkMarshalSlice `json:"networks" yaml:"networks"`
+	Routers  RtrMarshalSlice     `json:"routers" yaml:"routers"`
+	Endpts   EndptMarshalSlice   `json:"endpts" yaml:"endpts"`
+	Switches SwitchMarshalSlice  `json:"switches" yaml:"switches"`
+	Flows    FlowMarshalSlice    `json:"flows" yaml:"flows"`
+}
+
+func (tcm *TopoCfgMarshal) Unmarshal() *TopoCfg {
+	net_slice := make([]NetworkDesc,0)
+	rtr_slice := make([]RouterDesc,0)
+	switch_slice := make([]SwitchDesc,0)
+	endpt_slice := make([]EndptDesc,0) 
+	flow_slice  := make([]FlowDesc,0)
+
+	for _, net := range tcm.Networks {
+		net_slice = append(net_slice, *net.Unmarshal() )
+	}
+
+	for _, rtr:= range tcm.Routers {
+		rtr_slice = append( rtr_slice, *rtr.Unmarshal() )
+	}
+
+	for _, swtch := range tcm.Switches {
+		switch_slice = append(switch_slice, *swtch.Unmarshal() )
+	}
+
+	for _, endpt := range tcm.Endpts {
+		endpt_slice = append(endpt_slice, *endpt.Unmarshal() )
+	}
+
+	for _, flow := range tcm.Flows {
+		flow_slice = append(flow_slice, *flow.Unmarshal() )
+	}
+
+	tc := new(TopoCfg)
+	tc.Name = tcm.Name
+	tc.Networks = net_slice
+	tc.Routers = rtr_slice
+	tc.Switches = switch_slice
+	tc.Endpts = endpt_slice
+	tc.Flows = flow_slice
+	return tc
+} 
+
 
 // A TopoCfgDict holds instances of TopoCfg structures, in a map whose key is
 // a name for the topology.  Used to store pre-built instances of networks
@@ -1819,7 +1631,7 @@ func ReadTopoCfg(topoFileName string, useYAML bool, dict []byte) (*TopoCfg, erro
 	}
 
 	// dict has slice of bytes to process
-	example := TopoCfg{}
+	example := TopoCfgMarshal{}
 
 	// input path extension identifies whether we deserialized encoded json or encoded yaml
 	if useYAML {
@@ -1831,8 +1643,8 @@ func ReadTopoCfg(topoFileName string, useYAML bool, dict []byte) (*TopoCfg, erro
 	if err != nil {
 		return nil, err
 	}
-
-	return &example, nil
+	tc := example.Unmarshal()
+	return tc, nil
 }
 
 // DevDesc provides a description of a computing (or switching or routing) device
