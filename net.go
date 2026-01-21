@@ -664,6 +664,7 @@ type TopoDev interface {
 	DevAddIntrfc(*intrfcStruct)   // add a new interface to this device
     DevRmIntrfc(*intrfcStruct) bool  // remove the identified interface from the device
 	DevDelay(*NetworkMsg, float64, TransitType) float64
+	DevFunc() map[string]string
 	DevState() any                // every device as a structure of state that can be accessed
 	DevRng() *rngstream.RngStream // every device has its own RNG stream
 	DevAddActive(*NetworkMsg)     // add the connectID argument to the device's list of active connections
@@ -1499,7 +1500,7 @@ type endptState struct {
 	Packets int
 
 	InterruptDelay float64
-	DevExecFuncMap map[string]string
+	DevFuncMap map[string]string
 
 	BckgrndRate float64
 	BckgrndSrv  float64
@@ -1592,7 +1593,7 @@ func createEndptState(endptDesc *EndptDesc) *endptState {
 	eps.Trace = false
 	eps.Forward = make(DFS)
 	eps.Rngstrm = rngstream.New(endptDesc.Name)
-	eps.DevExecFuncMap = make(map[string]string)
+	eps.DevFuncMap = make(map[string]string)
 
 	eps.DescParam = make(map[string]string)
 	for key, value := range endptDesc.Param {
@@ -1602,13 +1603,18 @@ func createEndptState(endptDesc *EndptDesc) *endptState {
 	if len(endptDesc.Interfaces) > 0 {
 		for _, intrfc := range endptDesc.Interfaces {
 			for op, funcCode := range intrfc.IngressFunc {
-				eps.DevExecFuncMap[op] = funcCode				
+				eps.DevFuncMap[op] = funcCode				
 			}
 
 			for op, funcCode := range intrfc.EgressFunc {
-				eps.DevExecFuncMap[op] = funcCode				
+				eps.DevFuncMap[op] = funcCode				
 			}
 		}
+	}
+
+	eps.DevFuncMap = make(map[string]string)
+	for key, value := range endptDesc.Func {
+		eps.DevFuncMap[key] = value
 	}
 
 	// default, nothing happens in the background
@@ -1733,12 +1739,19 @@ func (endpt *EndPtDev) DevDelay(msg *NetworkMsg, now float64, transit TransitTyp
 	return 0.0
 }
 
+// DevFunc 
+func (endpt *EndPtDev) DevFunc() map[string]string {
+	return endpt.EndptState.DevFuncMap
+}
+
+
 // The SwtchDev struct holds information describing a run-time representation of a switch
 type SwtchDev struct {
 	SwitchName    string          // unique name
 	SwitchGroups  []string        // groups to which the switch may belong
 	SwitchModel   string          // model name, used to identify performance characteristics
 	SwitchID      int             // unique integer id, generated at model-load time
+	SwitchOp      string
 	HashID        uint32          // unique id based on hash
 	SwitchIntrfcs []*intrfcStruct // list of network interfaces embedded in the switch
 	SwitchNets    []*networkStruct // list of networks the switch may connect in
@@ -1756,9 +1769,10 @@ type SwtchState struct {
 	Capacity   float64
 	Forward    DFS
 	Packets    int
-	DevOpMap   map[string]string
+	DevFuncMap   map[string]string
     FuncEndService float64
 	DescParam map[string]string
+	OpCompleted float64
 	UserDefined any
 }
 
@@ -1768,9 +1782,11 @@ func createSwitchDev(switchDesc *SwitchDesc) *SwtchDev {
 	swtch.SwitchName = switchDesc.Name
 	swtch.SwitchModel = switchDesc.Model
 	swtch.SwitchID = nxtID()
+	swtch.SwitchOp = switchDesc.Op
 	swtch.SwitchIntrfcs = make([]*intrfcStruct, 0)
 	swtch.SwitchGroups = switchDesc.Groups
 	swtch.SwitchState = createSwitchState(switchDesc)
+
 	return swtch
 }
 
@@ -1784,8 +1800,7 @@ func createSwitchState(switchDesc *SwitchDesc) *SwtchState {
 	ss.Drop = false
 	ss.Rngstrm = rngstream.New(switchDesc.Name)
 	ss.Forward = make(map[int]intrfcIDPair)
-
-	ss.DevOpMap = make(map[string]string)
+	ss.OpCompleted = 0.0
 
 	ss.DescParam = make(map[string]string)
 	for key, value := range switchDesc.Param {
@@ -1795,20 +1810,19 @@ func createSwitchState(switchDesc *SwitchDesc) *SwtchState {
 	if len(switchDesc.Interfaces) > 0 {
 		for _, intrfc := range switchDesc.Interfaces {
 			for op, funcCode := range intrfc.IngressFunc {
-				ss.DevOpMap[op] = funcCode				
+				ss.DevFuncMap[op] = funcCode				
 			}
 
 			for op, funcCode := range intrfc.EgressFunc {
-				ss.DevOpMap[op] = funcCode				
+				ss.DevFuncMap[op] = funcCode				
 			}
 		}
 	}
 
-	if len(switchDesc.DevOp) > 0 {
-		for op, funcCode := range switchDesc.DevOp {
-			ss.DevOpMap[op] = funcCode
+	ss.DevFuncMap = make(map[string]string)
+	for op, funcCode := range switchDesc.Func {
+		ss.DevFuncMap[op] = funcCode
 		}
-	}
 
 	return ss
 }
@@ -1960,18 +1974,23 @@ func (swtch *SwtchDev) DevDelay(msg *NetworkMsg, now float64, transit TransitTyp
 
     // get the switching delay, independent of any functions.
     // Look for op code in message to over-ride default
-    switchOp := DefaultSwitchOp
+    switchOp := swtch.SwitchOp
+	funcCode := ""
     if len(msg.MetaData) > 0 {
         for metaKey := range msg.MetaData {
-            _, present := swtch.SwitchState.DevOpMap[metaKey]
+            _, present := swtch.SwitchState.DevFuncMap[metaKey]
             if present {
-                switchOp = msg.MetaData[metaKey]
+                funcCode = msg.MetaData[metaKey]
                 break
             }
         }   
     }
-    opDelay := DelayThruDevice(swtch, swtch.SwitchModel, switchOp, msg, true, now) 
+    opDelay := DelayThruDevice(swtch, swtch.SwitchModel, switchOp, funcCode, msg, true, now) 
     return opDelay
+}
+
+func (swtch *SwtchDev) DevFunc() map[string]string {
+	return swtch.SwitchState.DevFuncMap
 }
 
 // LogNetEvent satisfies TopoDev interface
@@ -1988,6 +2007,7 @@ type RtrDev struct {
 	RouterGroups  []string        // list of groups to which the router belongs
 	RouterModel   string          // attribute used to identify router performance characteristics
 	RouterID      int             // unique integer id assigned at model-load time
+	RouterOp      string
 	HashID        uint32          // unique id based on hash
 	RouterIntrfcs []*intrfcStruct // list of interfaces embedded in the router
 	RouterNets    []*networkStruct // list of networks router may connect in
@@ -2005,8 +2025,9 @@ type RtrState struct {
 	Forward map[int]intrfcIDPair
 	Packets int
 	DescParam    map[string]string
+	OpCompleted float64
 
-	DevOpMap   map[string]string
+	DevFuncMap   map[string]string
 
     FuncEndService float64
 	UserDefined  any
@@ -2018,9 +2039,21 @@ func createRouterDev(routerDesc *RouterDesc) *RtrDev {
 	router.RouterName = routerDesc.Name
 	router.RouterModel = routerDesc.Model
 	router.RouterID = nxtID()
+	router.RouterOp = routerDesc.Op
 	router.RouterIntrfcs = make([]*intrfcStruct, 0)
 	router.RouterGroups = routerDesc.Groups
 	router.RouterState = createRouterState(routerDesc)
+
+	router.RouterState.DevFuncMap = make(map[string]string)
+	for key, value := range routerDesc.Func {
+		router.RouterState.DevFuncMap[key] = value
+	}
+
+	router.RouterState.DescParam = make(map[string]string)
+	for key, value := range routerDesc.Param {
+		router.RouterState.DescParam[key] = value
+	}
+
 	return router
 }
 
@@ -2035,8 +2068,7 @@ func createRouterState(routerDesc *RouterDesc) *RtrState {
 	rs.Drop = false
 	rs.Rngstrm = rngstream.New(routerDesc.Name)
 	rs.Forward = make(map[int]intrfcIDPair)
-
-	rs.DevOpMap = make(map[string]string)
+	rs.OpCompleted = 0.0
 
 	rs.DescParam = make(map[string]string)
 	for key, value := range routerDesc.Param {
@@ -2046,20 +2078,19 @@ func createRouterState(routerDesc *RouterDesc) *RtrState {
 	if len(routerDesc.Interfaces) > 0 {
 		for _, intrfc := range routerDesc.Interfaces {
 			for op, funcCode := range intrfc.IngressFunc {
-				rs.DevOpMap[op] = funcCode				
+				rs.DevFuncMap[op] = funcCode				
 			}
 
 			for op, funcCode := range intrfc.EgressFunc {
-				rs.DevOpMap[op] = funcCode				
+				rs.DevFuncMap[op] = funcCode				
 			}
 		}
 	}
 
-	if len(routerDesc.DevOp) > 0 {
-		for op, funcCode := range routerDesc.DevOp {
-			rs.DevOpMap[op] = funcCode
-		}
-	}
+	rs.DevFuncMap = make(map[string]string)
+	for key, value := range routerDesc.Func {
+		rs.DevFuncMap[key] = value
+	}	
 	return rs
 }
 
@@ -2217,18 +2248,23 @@ func (router *RtrDev) DevRmActive(connectID int) {
 func (router *RtrDev) DevDelay(msg *NetworkMsg, now float64, transit TransitType) float64 {
     // get the routing delay, independent of any functions.
     // Look for op code in message to over-ride default
-    routeOp := DefaultRouterOp
+    routeOp  := router.RouterOp
+	funcCode := ""
     if len(msg.MetaData) > 0 {
         for metaKey := range msg.MetaData {
-            _, present := router.RouterState.DevOpMap[metaKey]
+            _, present := router.RouterState.DevFuncMap[metaKey]
             if present {
-                routeOp = msg.MetaData[metaKey]
+                funcCode = msg.MetaData[metaKey]
                 break
             }
         }   
     }
-    opDelay := DelayThruDevice(router, router.RouterModel, routeOp, msg, true, now) 
+    opDelay := DelayThruDevice(router, router.RouterModel, routeOp, funcCode, msg, true, now) 
     return opDelay
+}
+
+func (router *RtrDev) DevFunc () map[string]string {
+	return router.RouterState.DevFuncMap
 }
 
 // The intrfcsToDev struct describes a connection to a device.  Used in route descriptions
@@ -2664,8 +2700,8 @@ func enterIntrfcService(evtMgr *evtm.EventManager, context any, data any) any {
 				adwc := argDesc {model: "*", op: op}
 
                 // call a function to call associated with this op, if present 
-				funcHndlr, presentf   := IntrfcOpMethodMap[ad] 
-				funcHndlr2, presentwc := IntrfcOpMethodMap[adwc] 
+				funcHndlr, presentf   := IntrfcFuncMethodMap[ad] 
+				funcHndlr2, presentwc := IntrfcFuncMethodMap[adwc] 
 
 				if presentf {
 					latency = funcHndlr(topo_dev, intrfc.Name, nm, now, latency)
@@ -2764,7 +2800,7 @@ func FindFrameSize(frameID int, rt *[]intrfcsToDev) int {
 	return frameSize
 }
 
-func DelayThruDevice(device TopoDev, model, op string, msg *NetworkMsg, includesBW bool, now float64) float64 {
+func DelayThruDevice(device TopoDev, model, op string, funcCode string, msg *NetworkMsg, includesBW bool, now float64) float64 {
 	_, present := devOpExecTimeTbl[op]
 	if !present {
 		panic(fmt.Errorf("dev op timing requested for unknown op %v on model %s", op, model))
@@ -2804,20 +2840,65 @@ func DelayThruDevice(device TopoDev, model, op string, msg *NetworkMsg, includes
 		// remember that units here are microseconds, and the simulator is working at seconds
 		x = math.Max((x - 2*p*d), 0.0)
 	}
-	// if model and op are in op function execution table call it
-	ad   := argDesc{ model: model, op: op }	
-	adwc := argDesc{ model: "*", op: op }	
 
-	funcHndlr, funcPresent := DevOpMethodMap[ad]
-	funcHndlr2, funcWCPresent := DevOpMethodMap[adwc]
+	// see if we are to add a function execution cost
+	if len(funcCode) > 0 {
+		// look up the cost of the additional function
+		tbl, here := devOpExecTimeTbl[funcCode][model]
+		if !here || len(tbl) == 0 {
+			panic(fmt.Errorf("func op timing requested for unknown model %s executing op %s", model, funcCode))
+		}
+		msgLen := msg.MsgLen
+		y := devOpTimeFromTbl(tbl, funcCode, model, msgLen)
 
-	if funcPresent {
-		return funcHndlr(device, msg, now, x)
-	} 
+		x = x+y			
 
-	if funcWCPresent {
-		return funcHndlr2(device, msg, now, x)
-	} 
+		// see whether a function evaluation is also called for
+		funcTbl    := device.DevFunc()
+		_, present := funcTbl[funcCode]
+
+		if present { 
+			// do the function call
+			ad   := argDesc{ model: model, op: funcCode }	
+
+			_, serial_here := serialOp[ad]
+
+			// if serial is chosen for this op on this model then include the
+			// the impact of queuing for the op, if any
+			if serial_here {
+				if device.DevType() == SwitchCode {
+					swtch := device.(*SwtchDev)
+					opComplete := swtch.SwitchState.OpCompleted
+					if now < opComplete {
+						x += (opComplete-now)
+					} 
+					swtch.SwitchState.OpCompleted = now+x
+				} else if device.DevType() == RouterCode {
+					rtr := device.(*RtrDev)
+					opComplete := rtr.RouterState.OpCompleted
+					if now < opComplete {
+						x += (opComplete-now)
+					} 
+					rtr.RouterState.OpCompleted = now+x
+				}
+			}
+
+			// if model and op are in op function execution table call it
+
+			funcHndlr, funcPresent := DevFuncMethodMap[ad]
+
+			adwc := argDesc{ model: "*", op: op }	
+			funcHndlr2, funcWCPresent := DevFuncMethodMap[adwc]
+
+			if funcPresent {
+				return funcHndlr(device, msg, now, x)
+			} 
+
+			if funcWCPresent {
+				return funcHndlr2(device, msg, now, x)
+			} 
+		}
+	}
 	return x
 }
 

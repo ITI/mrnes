@@ -27,6 +27,7 @@ type DevExecDesc struct {
 	Bndwdth  float64 `json:"bndwdth" yaml:"bndwdth"`
     DevFunc  string  `json:"devfunc" yaml:"devfunc"`
 	Fixed    int     `json:"fixed" yaml:"fixed"`
+	Serial   int     `json:"serial" yaml:"serial"`
 }
 
 // A DevExecList holds a map (Times) whose key is the operation
@@ -586,7 +587,8 @@ type RouterDesc struct {
 	// Model is an attribute like "Cisco 6400". Used primarily in run-time configuration
 	Model string `json:"model" yaml:"model"`
 
-	DevOp map[string]string `json:"dev_op" yaml:"dev_op"`
+	Func  map[string]string `json:"func" yaml:"func"`
+	Op    string            `json:"op" yaml:"op"`
 	Param map[string]string `json:"param" yaml:"param"`
 
 	// list of names interfaces that describe the ports of the router
@@ -601,9 +603,10 @@ type RouterMarshal struct {
 	Groups []string `json:"groups" yaml:"groups"`
 
 	// Model is an attribute like "Cisco 6400". Used primarily in run-time configuration
-	Model string `json:"model" yaml:"model"`
+	Model string            `json:"model" yaml:"model"`
 
-	DevOp []string `json:"dev_op" yaml:"dev_op"`
+	Func  []string          `json:"func" yaml:"func"`
+	Op    string            `json:"op" yaml:"op"`
 
 	Param []string `json:"param" yaml:"param"`
 
@@ -617,16 +620,22 @@ func (rdm *RouterMarshal) Unmarshal() *RouterDesc {
 	rd.Groups = rdm.Groups
 	rd.Model  = rdm.Model
 
+	if len(rdm.Op) > 0 {
+		rd.Op     = rdm.Op
+	} else {
+		rd.Op   = DefaultRouterOp
+	}
+	
 	rd.Param = make(map[string]string)
 	for _, param := range rdm.Param {
 		p := strings.Split(param, ",")
 		rd.Param[ p[0] ] = p[1]		
 	}
 
-	rd.DevOp = make(map[string]string)
-	for _, dev_op := range rdm.DevOp {
-		p := strings.Split(dev_op, ",")
-		rd.DevOp[ p[0] ] = p[1]		
+	rd.Func = make(map[string]string)
+	for _, dev_func := range rdm.Func {
+		p := strings.Split(dev_func, ",")
+		rd.Func[ p[0] ] = p[1]		
 	}
 
 	rd.Interfaces = make([]IntrfcDesc,0)
@@ -643,7 +652,8 @@ type RouterFrame struct {
 	Model      string         // identifical to RouterDesc attribute
 	Interfaces []*IntrfcFrame // list of interface frames that describe the ports of the router
 	Param	   map[string]string
-	DevOp      map[string]string
+	Op         string
+	Func       map[string]string
 }
 
 // DefaultRouterName returns a unique name for a router
@@ -669,7 +679,8 @@ func CreateRouter(name, model string) *RouterFrame {
 	rtr.Interfaces = make([]*IntrfcFrame, 0)
 	rtr.Groups = []string{}
 	rtr.Param = make(map[string]string)
-	rtr.DevOp = make(map[string]string)
+	rtr.Func = make(map[string]string)
+	rtr.Op = DefaultRouterOp
 	return rtr
 }
 
@@ -742,6 +753,14 @@ func (rf *RouterFrame) DevAddIntrfc(iff *IntrfcFrame) error {
 func (rf *RouterFrame) AddGroup(groupName string) {
 	if !slices.Contains(rf.Groups, groupName) {
 		rf.Groups = append(rf.Groups, groupName)
+	}
+}
+
+// AddFunc adds a func map entry to a switch's map of functions, if not already present in that list
+func (rtr *RouterFrame) AddFunc(funcKey, funcCode string) {
+	_, present := rtr.Func[funcKey]
+	if !present {
+		rtr.Func[funcKey] = funcCode
 	}
 }
 
@@ -875,7 +894,8 @@ type SwitchDesc struct {
 	Groups     []string     `json:"groups" yaml:"groups"`
 	Model      string       `json:"model" yaml:"model"`
 	Interfaces []IntrfcDesc `json:"interfaces" yaml:"interfaces"`
-	DevOp      map[string]string `json:"dev_op" yaml:"dev_op"`
+	Op         string       `json:"dev_op" yaml:"dev_op"`
+	Func       map[string]string 
 	Param map[string]string `json:"param" yaml:"param"`
 }
 
@@ -885,8 +905,9 @@ type SwitchMarshal struct {
 	Groups     []string        `json:"groups" yaml:"groups"`
 	Model      string          `json:"model" yaml:"model"`
 	Interfaces []IntrfcMarshal `json:"interfaces" yaml:"interfaces"`
-	DevOp []string             `json:"dev_op" yaml:"dev_op"`
-	Param []string             `json:"param" yaml:"param"`
+	Op         string          `json:"dev_op" yaml:"dev_op"`
+	Func       []string        `json:"func" yaml:"func"`
+	Param      []string        `json:"param" yaml:"param"`
 }
 
 func (sdm *SwitchMarshal) Unmarshal() *SwitchDesc {
@@ -895,16 +916,22 @@ func (sdm *SwitchMarshal) Unmarshal() *SwitchDesc {
 	sd.Groups = sdm.Groups
 	sd.Model  = sdm.Model
 
+	if len(sdm.Op) > 0 {
+		sd.Op     = sdm.Op
+	} else {
+		sd.Op     = DefaultSwitchOp
+	}
+
 	sd.Param = make(map[string]string)
 	for _, param := range sdm.Param {
 		p := strings.Split(param, ",")
 		sd.Param[ p[0] ] = p[1]		
 	}
 
-	sd.DevOp = make(map[string]string)
-	for _, dev_op := range sdm.DevOp {
-		p := strings.Split(dev_op, ",")
-		sd.DevOp[ p[0] ] = p[1]		
+	sd.Func = make(map[string]string)
+	for _, dev_func := range sdm.Func {
+		p := strings.Split(dev_func, ",")
+		sd.Func[ p[0] ] = p[1]		
 	}
 
 	sd.Interfaces = make([]IntrfcDesc,0)
@@ -919,6 +946,8 @@ type SwitchFrame struct {
 	Name       string // unique string identifier used to reference the router
 	Groups     []string
 	Model      string         // device model identifier
+	Op         string         // switch operation 
+	Func       map[string]string
 	Param      map[string]string
 	Interfaces []*IntrfcFrame // interface frames that describe the ports of the router
 }
@@ -941,8 +970,10 @@ func CreateSwitch(name, model string) *SwitchFrame {
 
 	sf.Name = name
 	sf.Model = model
+	sf.Op    = DefaultSwitchOp
 	sf.Interfaces = make([]*IntrfcFrame, 0) // initialize for additions
 	sf.Groups = []string{}
+	sf.Func  = make(map[string]string)
 	sf.Param = make(map[string]string)
 	return sf
 }
@@ -1000,6 +1031,14 @@ func (sf *SwitchFrame) AddGroup(groupName string) {
 	}
 }
 
+// AddFunc adds a func map entry to a switch's map of functions, if not already present in that list
+func (sf *SwitchFrame) AddFunc(funcKey, funcCode string) {
+	_, present := sf.Func[funcKey]
+	if !present {
+		sf.Func[funcKey] = funcCode
+	}
+}
+
 // switchPresent returns a boolean flag indicating whether
 // a switch provided as input exists already in a list of switches
 // also provided as input
@@ -1045,6 +1084,7 @@ type EndptDesc struct {
 	Cores      int               `json:"cores" yaml:"cores"`
 	Accel      map[string]string `json:"accel" yaml:"accel"`
 	Interfaces []IntrfcDesc      `json:"interfaces" yaml:"interfaces"`
+	Func       map[string]string `json:"func" yaml:"func"`
 	Param map[string]string      `json:"param" yaml:"param"`
     Extern     string            `json:"extern" yaml:"extern"`
 }
@@ -1058,6 +1098,7 @@ type EndptMarshal struct {
 	Accel      []string          `json:"accel" yaml:"accel"`
 	Interfaces []IntrfcMarshal   `json:"interfaces" yaml:"interfaces"`
 	Param      []string          `json:"param" yaml:"param"`
+	Func       []string          `json:"func" yaml:"func"`
     Extern     string            `json:"extern" yaml:"extern"`
 }
 
@@ -1073,6 +1114,12 @@ func (eptdm *EndptMarshal) Unmarshal() *EndptDesc {
 	for _, param := range eptdm.Param {
 		p := strings.Split(param, ",")
 		eptd.Param[ p[0] ] = p[1]		
+	}
+
+	eptd.Func = make(map[string]string)
+	for _, func_code := range eptdm.Func {
+		p := strings.Split(func_code, ",")
+		eptd.Func[ p[0] ] = p[1]		
 	}
 
 	eptd.Accel = make(map[string]string)
@@ -1097,6 +1144,7 @@ type EndptFrame struct {
 	Accel      map[string]string
 	Interfaces []*IntrfcFrame // list of interfaces that describe the networks the endpt connects to
 	Param      map[string]string
+	Func	   map[string]string
 }
 
 // DefaultEndptName returns unique name for a endpt
@@ -1148,6 +1196,7 @@ func CreateEndpt(name, etype string, model string, cores int) *EndptFrame {
 
 	epf.Accel = make(map[string]string)
 	epf.Param = make(map[string]string)
+	epf.Func  = make(map[string]string)
 
 	// get a (presumeably unique) string name
 	if len(name) == 0 {

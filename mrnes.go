@@ -33,12 +33,12 @@ var devOpExecTimeTbl map[string]map[string][]OpExecDesc
 // operations done at the interface have access to the interface
 // structure, the network message, the current simulation time, and the basis execution time.
 // Returns the integrated execution time
-type IntrfcOpMethod func(TopoDev, string, *NetworkMsg, float64, float64) float64 
+type IntrfcFuncMethod func(TopoDev, string, *NetworkMsg, float64, float64) float64 
 
 // operations done in the interior of the device have access to the
 // device description, the network message, the current simulation time, and the basis execution time.
 // Returns the integrated execution time
-type DevOpMethod func(TopoDev, *NetworkMsg, float64, float64) float64
+type DevFuncMethod func(TopoDev, *NetworkMsg, float64, float64) float64
 
 // index into function method maps
 type argDesc struct {
@@ -46,33 +46,33 @@ type argDesc struct {
 	op    string
 }
 
-// DevOpMethodMap holds pointers to functions that are called in the interior of a device,
+// DevFuncMethodMap holds pointers to functions that are called in the interior of a device,
 // e.g. in place of 'route' or 'switch'
-var DevOpMethodMap map[argDesc]DevOpMethod = make(map[argDesc]DevOpMethod)
+var DevFuncMethodMap map[argDesc]DevFuncMethod = make(map[argDesc]DevFuncMethod)
 
-// IntrfcOpMethodMap holds pointers to functions that are called as messages pass through interfaces
-var IntrfcOpMethodMap map[argDesc]IntrfcOpMethod = make(map[argDesc]IntrfcOpMethod)
+// IntrfcFuncMethodMap holds pointers to functions that are called as messages pass through interfaces
+var IntrfcFuncMethodMap map[argDesc]IntrfcFuncMethod = make(map[argDesc]IntrfcFuncMethod)
 
-// AddDevOpMethod is called to add a new DevOpMethod to the global DevOpMethodMap
-func AddDevOpMethod(model, op string, dom DevOpMethod) {
+// AddDevFuncMethod is called to add a new DevFuncMethod to the global DevFuncMethodMap
+func AddDevFuncMethod(model, op string, dom DevFuncMethod) {
 	ad := argDesc{ model: model, op: op }
-	_, present := DevOpMethodMap[ad]
+	_, present := DevFuncMethodMap[ad]
 	if present {
 		fmt.Printf("DevOp method for (%s, %s) already registered\n", model, op)
 		return
 	}
-	DevOpMethodMap[ad] = dom
+	DevFuncMethodMap[ad] = dom
 }
 
-// AddIntrfcOpMethod is called to add a new DevOpMethod to the global DevOpMethodMap
-func AddIntrfcOpMethod(model, op string, iom IntrfcOpMethod) {
+// AddIntrfcFuncMethod is called to add a new DevFuncMethod to the global DevFuncMethodMap
+func AddIntrfcFuncMethod(model, op string, iom IntrfcFuncMethod) {
 	ad := argDesc{ model: model, op: op }
-	_, present := IntrfcOpMethodMap[ad]
+	_, present := IntrfcFuncMethodMap[ad]
 	if present {
 		fmt.Printf("IntrfcOp method for (%s, %s) already registered\n", model, op)
 		return
 	}
-	IntrfcOpMethodMap[ad] = iom
+	IntrfcFuncMethodMap[ad] = iom
 }
 
 // pointer to event manager shared through all files in mrnes package
@@ -235,6 +235,7 @@ func LoadTopo(topoFile string, idCounter int, traceMgr *TraceManager) error {
 }
 
 var fixedCosts map[argDesc]bool = make(map[argDesc]bool)
+var serialOp map[argDesc]bool = make(map[argDesc]bool)
 
 // LoadDevExec reads in the device-oriented function timings into
 // devOpExecTimeTbl.
@@ -258,19 +259,23 @@ func LoadDevExec(devExecFile string) error {
         for _, entry := range mapList {
             // skip the operation descriptions, leaving the devfunc
 			fixed := (entry.Fixed == 1)
+			serial := (entry.Serial == 1)
             devmodel := entry.Model
+			ad := argDesc{model: devmodel}
+
             if len(entry.DevFunc) > 0 {
-                devfunc := entry.DevFunc
-				if fixed { 
-					ad := argDesc{model: devmodel, op: devfunc}
-					fixedCosts[ad] = true
-				}
-            } else { 
-				if fixed { 
-					ad := argDesc{model: devmodel, op: entry.DevOp }
-					fixedCosts[ad] = true
-				}
-            }
+				ad.op = entry.DevFunc 
+			} else if len(entry.DevOp) > 0 {
+				ad.op = entry.DevOp
+			}
+		
+			if serial { 
+				serialOp[ad] = true
+			}
+
+			if fixed { 
+				fixedCosts[ad] = true
+			}
         }
     }         
 	return nil
